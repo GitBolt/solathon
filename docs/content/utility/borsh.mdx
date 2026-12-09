@@ -1,0 +1,73 @@
+---
+title: Borsh & Anchor Helpers
+description: Zero-dependency pure-Python Borsh binary serialization/deserialization and Anchor 8-byte instruction, account, and event discriminators.
+---
+
+import { Code } from '../../components/Code'
+
+# Borsh & Anchor Helpers
+
+Solathon 3 ships a fast, zero-dependency pure-Python **Borsh** codec (`BorshWriter` / `BorshReader`) alongside standard **Anchor** 8-byte SHA-256 discriminator helpers — ideal for calling Anchor or custom Solana programs without bulky third-party schema dependencies.
+
+## Encode an Anchor Instruction
+
+<Code>
+```python
+from solathon import BorshWriter, PublicKey, anchor_instruction_discriminator
+from solathon.core.instructions import AccountMeta, Instruction
+
+data = (
+    BorshWriter()
+    .write_fixed_bytes(anchor_instruction_discriminator("deposit"))
+    .write_u64(5_000_000)
+    .write_string("vault-alpha")
+    .write_option(referrer_pubkey, lambda w, pk: w.write_pubkey(pk))
+    .to_bytes()
+)
+
+ix = Instruction(
+    keys=[
+        AccountMeta(user.public_key, is_signer=True, is_writable=True),
+        AccountMeta(vault_pda, is_signer=False, is_writable=True),
+    ],
+    program_id=program_id,
+    data=data,
+)
+```
+</Code>
+
+## Decode an On-Chain Anchor Account
+
+<Code>
+```python
+from solathon import BorshReader, Client, anchor_account_discriminator
+
+expected_disc = anchor_account_discriminator("VaultState")
+
+with Client("https://api.devnet.solana.com") as client:
+    account = client.get_account_info(vault_pda, encoding="base64")
+    reader = BorshReader(account.decoded_data)
+    assert reader.read_fixed_bytes(8) == expected_disc
+
+    authority = reader.read_pubkey()
+    total_deposited = reader.read_u64()
+    name = reader.read_string()
+    paused = reader.read_bool()
+```
+</Code>
+
+## Supported Types
+
+| Type | Writer Method | Reader Method |
+| --- | --- | --- |
+| `bool` | `write_bool(v)` | `read_bool()` |
+| `u8` / `i8` | `write_u8(v)` / `write_i8(v)` | `read_u8()` / `read_i8()` |
+| `u16` / `i16` | `write_u16(v)` / `write_i16(v)` | `read_u16()` / `read_i16()` |
+| `u32` / `i32` | `write_u32(v)` / `write_i32(v)` | `read_u32()` / `read_i32()` |
+| `u64` / `i64` | `write_u64(v)` / `write_i64(v)` | `read_u64()` / `read_i64()` |
+| `u128` / `i128` | `write_u128(v)` / `write_i128(v)` | `read_u128()` / `read_i128()` |
+| `f32` / `f64` | `write_f32(v)` / `write_f64(v)` | `read_f32()` / `read_f64()` |
+| `String` / `Vec<u8>` | `write_string(s)` / `write_bytes(b)` | `read_string()` / `read_bytes()` |
+| `Pubkey` | `write_pubkey(pk)` | `read_pubkey()` |
+| `Option<T>` | `write_option(val, fn)` | `read_option(fn)` |
+| `Vec<T>` | `write_vec(items, fn)` | `read_vec(fn)` |

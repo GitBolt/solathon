@@ -18,6 +18,8 @@ class InflationGovernor:
     Convert Inflation Governer Information JSON to Class
     """
 
+    __slots__ = ("raw", "foundation", "foundation_term", "initial", "taper", "terminal")
+
     def __init__(self, response: InflationGovernorType) -> None:
         self.raw = response
         self.foundation = response["foundation"]
@@ -42,6 +44,8 @@ class InflationRateType(TypedDict):
 
 
 class InflationRate:
+    __slots__ = ("raw", "epoch", "foundation", "validator", "total")
+
     def __init__(self, response: InflationRateType) -> None:
         self.raw = response
         self.epoch = response["epoch"]
@@ -69,6 +73,15 @@ class InflationReward:
     """
     Convert Inflation Reward Information JSON to Class
     """
+
+    __slots__ = (
+        "raw",
+        "epoch",
+        "effective_slot",
+        "amount",
+        "post_balance",
+        "commission",
+    )
 
     def __init__(self, response: InflationRewardType) -> None:
         self.raw = response

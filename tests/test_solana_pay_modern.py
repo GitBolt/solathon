@@ -10,16 +10,6 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from solders.hash import Hash
-from solders.instruction import CompiledInstruction as SoldersCompiledInstruction
-from solders.message import Message as SoldersMessage
-from solders.message import MessageHeader as SoldersMessageHeader
-from solders.message import MessageV0 as SoldersMessageV0
-from solders.message import MessageV1 as SoldersMessageV1
-from solders.message import TransactionConfig as SoldersTransactionConfig
-from solders.signature import Signature as SoldersSignature
-from solders.transaction import Transaction as SoldersTransaction
-from solders.transaction import VersionedTransaction as SoldersVersionedTransaction
 
 from solathon.core.instructions import (
     MEMO_PROGRAM_ID,
@@ -28,6 +18,7 @@ from solathon.core.instructions import (
     transfer,
 )
 from solathon.core.layouts import SYSTEM_PROGRAM_ID
+from solathon.core.message import CompiledInstruction, Message, MessageHeader
 from solathon.core.types import TransactionSignature
 from solathon.core.types.account_info import AccountInfo
 from solathon.core.types.block import BlockHash
@@ -82,40 +73,47 @@ def zero_payer_transaction_wire(
 ) -> bytes:
     """Build the temporarily unsanitized zero-payer form allowed by Pay."""
 
-    header = SoldersMessageHeader(2, 0, 0)
-    keys = [
-        PublicKey(0).to_solders(),
-        account.to_solders(),
-        recipient.to_solders(),
-    ]
-    instruction = SoldersCompiledInstruction(
-        0,
-        b"\x02\x00\x00\x00" + (1).to_bytes(8, "little"),
-        bytes([1, 2]),
-    )
-    native_hash = Hash.from_string(recent_blockhash)
-    signatures = [SoldersSignature.default(), SoldersSignature.default()]
+    from solathon.core.base58 import b58decode
+    from solathon.transaction import DEFAULT_SIGNATURE
+
+    header = MessageHeader(2, 0, 0)
+    keys = [PublicKey(0), account, recipient]
+    ix_data = b"\x02\x00\x00\x00" + (1).to_bytes(8, "little")
+    instruction = CompiledInstruction(bytes([1, 2]), 0, ix_data)
+    sigs = DEFAULT_SIGNATURE + DEFAULT_SIGNATURE
     if version is None:
-        message = SoldersMessage.new_with_compiled_instructions(
-            2, 0, 0, keys, native_hash, [instruction]
-        )
-        return bytes(SoldersTransaction.populate(message, signatures))
+        message = Message(header, keys, [instruction], recent_blockhash)
+        return b"\x02" + sigs + message.serialize()
     if version == 0:
-        versioned_message = SoldersMessageV0(
-            header, keys, native_hash, [instruction], []
+        msg_bytes = (
+            b"\x80"
+            + bytes([2, 0, 0])
+            + b"\x03"
+            + b"".join(bytes(k) for k in keys)
+            + b58decode(recent_blockhash)
+            + b"\x01"
+            + bytes([0, 2, 1, 2, len(ix_data)])
+            + ix_data
+            + b"\x00"
         )
-    else:
-        versioned_message = SoldersMessageV1(
-            header,
-            SoldersTransactionConfig(
-                compute_unit_limit=200_000,
-                loaded_accounts_data_size_limit=64_000,
-            ),
-            native_hash,
-            keys,
-            [instruction],
-        )
-    return bytes(SoldersVersionedTransaction.populate(versioned_message, signatures))
+        return b"\x02" + sigs + msg_bytes
+    config = TransactionConfig(
+        compute_unit_limit=200_000,
+        loaded_accounts_data_size_limit=64_000,
+    )
+    msg_bytes = (
+        b"\x81"
+        + bytes([2, 0, 0])
+        + struct.pack("<I", config.mask)
+        + b58decode(recent_blockhash)
+        + bytes([1, 3])
+        + b"".join(bytes(k) for k in keys)
+        + config.serialize_values()
+        + struct.pack("<BBH", 0, 2, len(ix_data))
+        + bytes([1, 2])
+        + ix_data
+    )
+    return msg_bytes + sigs
 
 
 class TransferClient:
@@ -1008,7 +1006,7 @@ def test_fetch_transaction_understands_unsigned_v0_and_v1_wire_layouts(
 ) -> None:
     signer = keypair(15)
     instruction = transfer(signer.public_key, public_key(16), 1)
-    old_hash = Hash.from_string(blockhash(126))
+    old_hash = blockhash(126)
     if version == 0:
         message = MessageV0.compile(signer.public_key, [instruction], old_hash)
     else:

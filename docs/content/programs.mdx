@@ -1,0 +1,140 @@
+---
+title: Native Solana Programs
+description: Pure-Python instruction builders for System Program, Durable Nonces, Compute Budget, Memo, Address Lookup Tables (ALT), and Stake Program.
+---
+
+import { Code } from '../components/Code'
+
+# Native Solana Programs
+
+Solathon 3 ships pure-Python instruction builders and account decoders for Solana's core native and standard programs.
+
+## Address Lookup Table (ALT) Program
+
+Create, extend, freeze, deactivate, and close on-chain Address Lookup Tables for compressed `MessageV0` transactions:
+
+<Code>
+```python
+from solathon import Client, Keypair, MessageV0, VersionedTransaction
+from solathon.programs import (
+    create_lookup_table,
+    deactivate_lookup_table,
+    extend_lookup_table,
+    freeze_lookup_table,
+    close_lookup_table,
+)
+
+payer = Keypair.from_file("~/.config/solana/id.json")
+
+with Client("https://api.devnet.solana.com") as client:
+    slot = client.get_slot(commitment="finalized")
+    create_ix, alt_address = create_lookup_table(
+        authority=payer.public_key,
+        payer=payer.public_key,
+        recent_slot=slot,
+    )
+    extend_ix = extend_lookup_table(
+        lookup_table=alt_address,
+        authority=payer.public_key,
+        new_addresses=[recipient_a, recipient_b],
+        payer=payer.public_key,
+    )
+    # Fetch decoded table once active
+    alt_account = client.get_address_lookup_table(alt_address, commitment="confirmed")
+```
+</Code>
+
+## Native Stake Program
+
+Full staking lifecycle instructions under `solathon.programs`:
+
+<Code>
+```python
+from solathon import Keypair
+from solathon.programs import (
+    Authorized,
+    Lockup,
+    StakeAuthorize,
+    authorize_stake,
+    create_stake_account,
+    deactivate_stake,
+    delegate_stake,
+    merge_stake,
+    split_stake,
+    withdraw_stake,
+)
+
+stake_kp = Keypair()
+ixs = create_stake_account(
+    from_pubkey=payer.public_key,
+    stake_pubkey=stake_kp.public_key,
+    authorized=Authorized(staker=payer.public_key, withdrawer=payer.public_key),
+    lamports=1_000_000_000,
+    lockup=Lockup(),
+)
+delegate_ix = delegate_stake(
+    stake_pubkey=stake_kp.public_key,
+    authorized_staker=payer.public_key,
+    vote_pubkey=validator_vote_account,
+)
+```
+</Code>
+
+## Durable Nonces
+
+Create, decode, and sign offline durable-nonce transactions:
+
+<Code>
+```python
+from solathon import Client, Keypair, NonceInformation, Transaction
+from solathon.core.instructions import (
+    advance_nonce_account,
+    create_nonce_account,
+    transfer,
+)
+
+nonce_kp = Keypair()
+
+with Client("https://api.devnet.solana.com") as client:
+    rent = client.get_minimum_balance_for_rent_exemption(80)
+    create_ixs = create_nonce_account(
+        payer.public_key, nonce_kp.public_key, payer.public_key, rent
+    )
+
+    # Later, fetch and decode the on-chain nonce account
+    nonce_state = client.get_nonce_account(nonce_kp.public_key, commitment="confirmed")
+    tx = Transaction(
+        fee_payer=payer.public_key,
+        nonce_info=NonceInformation(
+            nonce_state.nonce,
+            advance_nonce_account(nonce_kp.public_key, payer.public_key),
+        ),
+        signers=[payer],
+        instructions=[transfer(payer.public_key, recipient, 10_000)],
+    )
+```
+</Code>
+
+## Compute Budget & Priority Fees
+
+Pair `estimate_compute_units()` and `estimate_priority_fee()` with Compute Budget instructions:
+
+<Code>
+```python
+from solathon.core.compute_budget import (
+    request_heap_frame,
+    set_compute_unit_limit,
+    set_compute_unit_price,
+    set_loaded_accounts_data_size_limit,
+)
+
+cu_limit = client.estimate_compute_units(draft_tx, margin=1.15)
+cu_price = client.estimate_priority_fee(accounts=[payer.public_key], percentile=75)
+
+instructions = [
+    set_compute_unit_limit(cu_limit),
+    set_compute_unit_price(cu_price),
+    *app_instructions,
+]
+```
+</Code>

@@ -1,13 +1,22 @@
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 
 if TYPE_CHECKING:
     from .async_client import AsyncClient
+    from .borsh import (
+        BorshReader,
+        BorshWriter,
+        anchor_account_discriminator,
+        anchor_event_discriminator,
+        anchor_instruction_discriminator,
+    )
     from .client import Client
+    from .core.instructions import NonceAccount
     from .keypair import Keypair, PrivateKey
     from .publickey import PublicKey
+    from .signature import Signature
     from .solana_pay import (
         create_qr,
         create_transfer,
@@ -21,9 +30,13 @@ if TYPE_CHECKING:
         ASSOCIATED_TOKEN_PROGRAM_ID,
         TOKEN_2022_PROGRAM_ID,
         TOKEN_PROGRAM_ID,
+        AuthorityType,
+        MetadataPointer,
         TokenAccount,
         TokenExtensionType,
+        TokenMetadata,
         TokenMint,
+        TransferFeeConfig,
         UnsupportedTokenExtensionError,
         create_associated_token_account,
         get_associated_token_address,
@@ -35,34 +48,50 @@ if TYPE_CHECKING:
     from .transaction import NonceInformation, Transaction
     from .versioned import (
         AddressLookupTableAccount,
+        AddressLookupTableState,
         MessageAddressTableLookup,
         MessageV0,
         MessageV1,
         TransactionConfig,
         VersionedTransaction,
     )
+    from .ws_client import AsyncWebSocketClient, Subscription
 
 _LAZY_EXPORTS = {
     "ASSOCIATED_TOKEN_PROGRAM_ID": ".token",
     "AddressLookupTableAccount": ".versioned",
+    "AddressLookupTableState": ".versioned",
     "AsyncClient": ".async_client",
+    "AsyncWebSocketClient": ".ws_client",
+    "AuthorityType": ".token",
+    "BorshReader": ".borsh",
+    "BorshWriter": ".borsh",
     "Client": ".client",
     "Keypair": ".keypair",
     "MessageAddressTableLookup": ".versioned",
     "MessageV0": ".versioned",
     "MessageV1": ".versioned",
+    "MetadataPointer": ".token",
+    "NonceAccount": ".core.instructions",
     "NonceInformation": ".transaction",
     "PrivateKey": ".keypair",
     "PublicKey": ".publickey",
+    "Signature": ".signature",
+    "Subscription": ".ws_client",
     "Transaction": ".transaction",
     "TransactionConfig": ".versioned",
     "TOKEN_2022_PROGRAM_ID": ".token",
     "TOKEN_PROGRAM_ID": ".token",
     "TokenAccount": ".token",
     "TokenExtensionType": ".token",
+    "TokenMetadata": ".token",
     "TokenMint": ".token",
+    "TransferFeeConfig": ".token",
     "UnsupportedTokenExtensionError": ".token",
     "VersionedTransaction": ".versioned",
+    "anchor_account_discriminator": ".borsh",
+    "anchor_event_discriminator": ".borsh",
+    "anchor_instruction_discriminator": ".borsh",
     "create_qr": ".solana_pay",
     "create_associated_token_account": ".token",
     "create_transfer": ".solana_pay",
@@ -95,26 +124,40 @@ def __dir__() -> list[str]:
 __all__ = [
     "ASSOCIATED_TOKEN_PROGRAM_ID",
     "AddressLookupTableAccount",
+    "AddressLookupTableState",
     "AsyncClient",
+    "AsyncWebSocketClient",
+    "AuthorityType",
+    "BorshReader",
+    "BorshWriter",
     "Client",
     "Keypair",
     "MessageAddressTableLookup",
     "MessageV0",
     "MessageV1",
+    "MetadataPointer",
+    "NonceAccount",
     "NonceInformation",
     "PrivateKey",
     "PublicKey",
-    "Transaction",
-    "TransactionConfig",
+    "Signature",
+    "Subscription",
     "TOKEN_2022_PROGRAM_ID",
     "TOKEN_PROGRAM_ID",
     "TokenAccount",
     "TokenExtensionType",
+    "TokenMetadata",
     "TokenMint",
+    "Transaction",
+    "TransactionConfig",
+    "TransferFeeConfig",
     "UnsupportedTokenExtensionError",
     "VersionedTransaction",
-    "create_qr",
+    "anchor_account_discriminator",
+    "anchor_event_discriminator",
+    "anchor_instruction_discriminator",
     "create_associated_token_account",
+    "create_qr",
     "create_transfer",
     "encode_url",
     "fetch_transaction",
@@ -123,7 +166,7 @@ __all__ = [
     "parse_mint",
     "parse_token_account",
     "parse_url",
-    "validate_transfer",
     "token_amount_to_base_units",
     "transfer_checked",
+    "validate_transfer",
 ]

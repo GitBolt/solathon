@@ -6,7 +6,29 @@ export const generateStaticParams = generateStaticParamsFor('mdxPath')
 export async function generateMetadata({ params }) {
   const { mdxPath } = await params
   const { metadata } = await importPage(mdxPath)
-  return metadata
+  const slug = Array.isArray(mdxPath) && mdxPath.length > 0 ? `/${mdxPath.join('/')}` : '/'
+  const canonical = `https://solathon.vercel.app${slug}`
+
+  return {
+    ...metadata,
+    alternates: {
+      canonical
+    },
+    openGraph: {
+      title: metadata.title ? `${metadata.title} | Solathon Docs` : 'Solathon Docs',
+      description: metadata.description,
+      url: canonical,
+      images: ['/og.png'],
+      siteName: 'Solathon',
+      type: 'article'
+    },
+    twitter: {
+      card: 'summary_large_image',
+      title: metadata.title ? `${metadata.title} | Solathon Docs` : 'Solathon Docs',
+      description: metadata.description,
+      images: ['/og.png']
+    }
+  }
 }
 
 const Wrapper = getMDXComponents().wrapper

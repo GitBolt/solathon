@@ -1,4 +1,5 @@
 export default {
-  client: 'Client',
-  client_async: 'Async Client'
+  client: 'Sync Client',
+  client_async: 'Async Client',
+  websocket: 'WebSocket PubSub'
 }

@@ -1,17 +1,24 @@
 ---
-title: Solathon
-description: A modern Solana SDK for Python with synchronous and asynchronous RPC clients.
+title: Solathon — High-Performance Pure-Python Solana SDK
+description: Build fast, type-safe Solana applications in 100% pure Python with HTTP/2 JSON-RPC, multiplexed WebSockets, Versioned Transactions (v0 & v1), full Token-2022 Extensions, Address Lookup Tables, Stake, Borsh, and Solana Pay.
 ---
 
 import { Callout } from 'nextra/components'
 import { Code } from '../components/Code'
 
-<div>
-  <h1 className="solathon-wordmark">Solathon</h1>
-  <div className="solathon-intro">
-    A fast, modern Solana SDK for Python, with type annotations and matching
-    synchronous and asynchronous clients.
+<div className="solathon-hero">
+  <div className="solathon-badge-row">
+    <span className="solathon-badge solathon-badge-accent">v3.0 • 100% Pure Python</span>
+    <span className="solathon-badge">Zero Rust / solders Dependency</span>
+    <span className="solathon-badge">Python 3.11 – 3.14</span>
+    <span className="solathon-badge">Agave Ready</span>
   </div>
+  <h1 className="solathon-wordmark">Solathon</h1>
+  <p className="solathon-intro">
+    The fastest pure-Python Solana SDK — engineered from the ground up for low
+    latency, tiny universal wheels, matching sync/async RPC clients, multiplexed
+    WebSocket PubSub, v0/v1 transactions, and complete Token-2022 support.
+  </p>
 </div>
 
 <Code>
@@ -20,95 +27,156 @@ pip install solathon
 ```
 </Code>
 
-<Callout type="info">
-  Solathon 2 requires Python 3.11 or newer. Versioned transactions use the
-  native `solders` implementation for Solana-compatible compilation and wire
-  encoding.
-</Callout>
+Optional extras for HTTP/2 multiplexing and Solana Pay QR codes:
 
-## Why Solathon?
+<Code>
+```bash
+pip install "solathon[http2,qr]"
+```
+</Code>
 
-- **Complete RPC coverage.** Access current Solana HTTP RPC methods through a
-  consistent Python API.
-- **Sync and async.** `Client` and `AsyncClient` expose the same method surface
-  and support context managers for deterministic connection cleanup.
-- **Modern transactions.** Build legacy, v0 address-lookup-table, and v1
-  transaction messages.
-- **Token-ready.** Query the original Token Program and Token-2022, including
-  extension-aware account parsing.
-- **Solana Pay.** Encode, parse, create, and validate native SOL, classic SPL
-  Token, and basic Token-2022 payment requests; QR support is available through
-  the optional `qr` extra.
+<div className="solathon-metrics">
+  <div className="solathon-stat">
+    <div className="solathon-stat-value">4.5M+ ops/s</div>
+    <div className="solathon-stat-label">PublicKey construction (0.22 µs)</div>
+  </div>
+  <div className="solathon-stat">
+    <div className="solathon-stat-value">75,600 tx/s</div>
+    <div className="solathon-stat-label">v0 ALT wire deserialization (13.2 µs)</div>
+  </div>
+  <div className="solathon-stat">
+    <div className="solathon-stat-value">25,700 PDA/s</div>
+    <div className="solathon-stat-label">Pure-Python Ed25519 Jacobi curve check</div>
+  </div>
+  <div className="solathon-stat">
+    <div className="solathon-stat-value">7.2× faster</div>
+    <div className="solathon-stat-label">Legacy TX build + sign + serialize vs v2</div>
+  </div>
+</div>
 
-## Read an account balance
+## Why Solathon 3?
 
-Clients return cleaned values by default. Pass `clean_response=False` when you
-need the full JSON-RPC envelope.
+<div className="solathon-grid">
+  <div className="solathon-card">
+    <h3>100% Pure Python</h3>
+    <p>
+      Zero Rust toolchains or heavy <code>solders</code> wheels. Universal
+      <code>py3-none-any</code> installs anywhere Python 3.11+ runs, backed by
+      fast <code>__slots__</code> primitives and a 2.4× faster Base58 engine.
+    </p>
+  </div>
+  <div className="solathon-card">
+    <h3>Multiplexed WebSocket PubSub</h3>
+    <p>
+      Stream slots, logs, accounts, programs, blocks, and instant signature
+      confirmations concurrently over a single shared WebSocket connection.
+    </p>
+  </div>
+  <div className="solathon-card">
+    <h3>Legacy, v0 ALT &amp; v1 Ready</h3>
+    <p>
+      Full Address Lookup Table lifecycle (create, extend, freeze, deactivate,
+      close), canonical v0 compilation, and forward-compatible SIMD-0385 v1.
+    </p>
+  </div>
+  <div className="solathon-card">
+    <h3>Complete SPL &amp; Token-2022</h3>
+    <p>
+      Program-aware ATAs, minting, burning, TransferFee, MetadataPointer +
+      native TokenMetadata, MemoTransfer, Pausable, PermanentDelegate, and TLV
+      decoders.
+    </p>
+  </div>
+  <div className="solathon-card">
+    <h3>HTTP/2, Batching &amp; Retries</h3>
+    <p>
+      Tuned connection pooling, compact JSON, ordered JSON-RPC batching,
+      automatic 429/5xx backoff, plus compute-unit and priority-fee estimators.
+    </p>
+  </div>
+  <div className="solathon-card">
+    <h3>Borsh, Anchor &amp; Solana Pay</h3>
+    <p>
+      Zero-dependency <code>BorshWriter</code>/<code>BorshReader</code>, Anchor
+      8-byte discriminators, Native Stake Program, Durable Nonces, and full
+      Solana Pay spec support.
+    </p>
+  </div>
+</div>
+
+## Quickstart: Query Devnet
 
 <Code>
 ```python
 from solathon import Client, PublicKey
 
-address = PublicKey("B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai")
+owner = PublicKey("B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai")
 
-with Client("https://api.devnet.solana.com") as client:
-    balance = client.get_balance(address)
+with Client("https://api.devnet.solana.com", max_retries=3) as client:
+    balance = client.get_balance(owner, commitment="confirmed")
+    fee = client.estimate_priority_fee([owner], percentile=75)
 
-print(balance)  # lamports
+print(f"Balance: {balance} lamports | Priority fee: {fee} micro-lamports/CU")
 ```
 </Code>
 
-## Send and confirm a transfer
-
-`send_and_confirm_transaction` tracks the transaction's last valid block
-height instead of relying only on a fixed wall-clock timeout.
+## Quickstart: Send and confirm with priority fees
 
 <Code>
 ```python
 from solathon import Client, Keypair, PublicKey, Transaction
-from solathon.core.instructions import transfer
+from solathon.core.compute_budget import (
+    set_compute_unit_limit,
+    set_compute_unit_price,
+)
+from solathon.core.instructions import create_memo, transfer
 
 sender = Keypair.from_file("~/.config/solana/id.json")
-receiver = PublicKey("B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai")
-transaction = Transaction(
-    instructions=[
-        transfer(
-            from_public_key=sender.public_key,
-            to_public_key=receiver,
-            lamports=10_000,
-        )
-    ],
-    signers=[sender],
-)
+recipient = PublicKey("B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai")
 
 with Client("https://api.devnet.solana.com") as client:
-    signature = client.send_and_confirm_transaction(transaction)
+    tx = Transaction(
+        fee_payer=sender.public_key,
+        signers=[sender],
+        instructions=[
+            set_compute_unit_limit(50_000),
+            set_compute_unit_price(client.estimate_priority_fee(percentile=75)),
+            create_memo("sent-with-solathon-3", [sender.public_key]),
+            transfer(sender.public_key, recipient, 10_000),
+        ],
+    )
+    signature = client.send_and_confirm_transaction(
+        tx,
+        commitment="confirmed",
+        options={"preflightCommitment": "confirmed"},
+    )
 
-print(signature)
+print("Confirmed:", signature)
 ```
 </Code>
 
-## Use the asynchronous client
+## Quickstart: Real-time WebSocket PubSub
 
 <Code>
 ```python
 import asyncio
-
-from solathon import AsyncClient, PublicKey
+from solathon import AsyncWebSocketClient
 
 
 async def main() -> None:
-    address = PublicKey("B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai")
-    async with AsyncClient("https://api.devnet.solana.com") as client:
-        print(await client.get_balance(address))
+    async with AsyncWebSocketClient("https://api.devnet.solana.com") as ws:
+        async with await ws.slot_subscribe() as slots:
+            async for event in slots:
+                print(f"slot={event['slot']} parent={event['parent']}")
+                break
 
 
 asyncio.run(main())
 ```
 </Code>
 
-<Callout type="warning">
-  Transaction v1 is implemented for forward compatibility, but it must only be
-  submitted to clusters that advertise v1 support. Continue using legacy or v0
-  transactions on clusters that do not.
+<Callout type="info">
+  Solathon 3.0 removes the <code>solders</code> and <code>base58</code>
+  dependencies completely. Every primitive is tested live against both local
+  <code>solana-test-validator</code> (Agave) and public Solana Devnet.
 </Callout>

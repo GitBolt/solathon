@@ -3,9 +3,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, cast
 
-from base58 import b58decode
-
 from ..client import Client
+from ..core.base58 import b58decode
 from ..core.instructions import MEMO_PROGRAM_ID
 from ..core.layouts import SYSTEM_PROGRAM_ID, InstructionType
 from ..core.types import Commitment
@@ -357,7 +356,7 @@ def _token_balance_amount(balance: dict) -> tuple[int, int]:
 
 
 def _account_indexes(accounts, account_count: int) -> list[int]:
-    if not isinstance(accounts, list) or any(
+    if not isinstance(accounts, (list, bytes, bytearray)) or any(
         not isinstance(index, int)
         or isinstance(index, bool)
         or not 0 <= index < account_count
@@ -368,7 +367,9 @@ def _account_indexes(accounts, account_count: int) -> list[int]:
 
 
 def _instruction_data(value) -> bytes:
-    if not isinstance(value, (str, bytes)):
+    if isinstance(value, bytes):
+        return value
+    if not isinstance(value, str):
         raise ValueError("Transfer instruction contains invalid data")
     try:
         return b58decode(value)

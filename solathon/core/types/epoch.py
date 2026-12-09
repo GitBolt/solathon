@@ -19,6 +19,16 @@ class Epoch:
     Convert Epoch Information JSON to Class
     """
 
+    __slots__ = (
+        "raw",
+        "epoch",
+        "absolute_slot",
+        "block_height",
+        "slot_index",
+        "slots_in_epoch",
+        "transaction_count",
+    )
+
     def __init__(self, response: EpochType) -> None:
         self.raw = response
         self.epoch = response["epoch"]
@@ -48,6 +58,15 @@ class EpochSchedule:
     """
     Convert Epoch Schedule Information JSON to Class
     """
+
+    __slots__ = (
+        "raw",
+        "slots_per_epoch",
+        "leader_schedule_slot_offset",
+        "warmup",
+        "first_normal_epoch",
+        "first_normal_slot",
+    )
 
     def __init__(self, response: EpochScheduleType) -> None:
         self.raw = response

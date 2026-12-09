@@ -3,8 +3,6 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
-from solders.pubkey import Pubkey
-from solders.token.associated import get_associated_token_address as solders_ata
 
 from solathon.core.layouts import SYSVAR_RENT_ID
 from solathon.publickey import PublicKey
@@ -70,19 +68,24 @@ def token_account_base(mint: PublicKey, owner: PublicKey) -> bytes:
     )
 
 
-def test_program_aware_associated_token_address_matches_solders() -> None:
+def test_program_aware_associated_token_address_derivation() -> None:
     owner = key(1)
     mint = key(80)
 
     classic = get_associated_token_address(owner, mint)
-    assert classic.to_solders() == solders_ata(owner.to_solders(), mint.to_solders())
+    expected_classic, _ = PublicKey.find_program_address(
+        [bytes(owner), bytes(TOKEN_PROGRAM_ID), bytes(mint)],
+        ASSOCIATED_TOKEN_PROGRAM_ID,
+    )
+    assert classic == expected_classic
+    assert not classic.is_on_curve()
 
     token_2022 = get_associated_token_address(owner, mint, TOKEN_2022_PROGRAM_ID)
-    expected, _ = Pubkey.find_program_address(
+    expected_2022, _ = PublicKey.find_program_address(
         [bytes(owner), bytes(TOKEN_2022_PROGRAM_ID), bytes(mint)],
-        ASSOCIATED_TOKEN_PROGRAM_ID.to_solders(),
+        ASSOCIATED_TOKEN_PROGRAM_ID,
     )
-    assert token_2022.to_solders() == expected
+    assert token_2022 == expected_2022
     assert token_2022 != classic
 
 

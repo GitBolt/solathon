@@ -4,12 +4,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from base58 import b58decode, b58encode
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
-from solders.signature import Signature as SoldersSignature
-from solders.transaction import Transaction as SoldersTransaction
 
+from .core.base58 import b58decode
 from .core.compile import ordered_account_metas
 from .core.instructions import AccountMeta, Instruction
 from .core.layouts import (
@@ -21,15 +19,18 @@ from .core.message import (
     CompiledInstruction,
     Message,
     MessageHeader,
+    _append_shortvec,
+    decode_length_at,
 )
 from .keypair import Keypair
 from .publickey import PublicKey
 
 PACKET_DATA_SIZE = 1232
 DEFAULT_SIGNATURE = bytes(64)
+SIGNATURE_LENGTH = 64
 
 
-@dataclass
+@dataclass(slots=True)
 class PKSigPair:
     public_key: PublicKey
     signature: bytes | None = None
@@ -107,15 +108,28 @@ def _public_key(signer: PublicKey | Keypair) -> PublicKey:
 
 def _meta_public_key(meta: AccountMeta) -> PublicKey:
     value = meta.public_key
-    return PublicKey(bytes(value)) if isinstance(value, PublicKey) else PublicKey(value)
+    return value if isinstance(value, PublicKey) else PublicKey(value)
 
 
 class Transaction:
-    """A legacy Solana transaction.
+    """A high-performance pure-Python legacy Solana transaction.
 
     Use :class:`MessageV0` and :class:`VersionedTransaction` for address
     lookup tables and other versioned-transaction workflows.
     """
+
+    __slots__ = (
+        "fee_payer",
+        "nonce_info",
+        "recent_blockhash",
+        "signers",
+        "instructions",
+        "signatures",
+        "_message",
+        "_message_bytes",
+        "_message_cache_state",
+        "_trusted_sigs",
+    )
 
     def __init__(
         self,
@@ -132,7 +146,7 @@ class Transaction:
         )
         self.nonce_info = _nonce_information(nonce_info)
         self.recent_blockhash = recent_blockhash
-        self.signers = list(signers or [])
+        self.signers: list[PublicKey | Keypair] = list(signers or [])
         self.instructions: list[Instruction] = []
 
         instruction_values = list(instructions or [])
@@ -145,13 +159,16 @@ class Transaction:
         signature_values = list(signatures or [])
         if not all(isinstance(signature, PKSigPair) for signature in signature_values):
             raise TypeError("signatures must contain only PKSigPair objects")
-        self.signatures = signature_values
+        self.signatures: list[PKSigPair] = signature_values
         if not self.signatures:
             self.signatures = [
                 PKSigPair(public_key=_public_key(signer)) for signer in self.signers
             ]
         self._message: Message | None = None
+        self._message_bytes: bytes | None = None
         self._message_cache_state: tuple[Any, ...] | None = None
+        # Maps (sign_data, tuple_of_sigs) when signatures were generated/verified locally.
+        self._trusted_sigs: tuple[bytes, tuple[bytes | None, ...]] | None = None
 
     def _effective_instructions(self) -> list[Instruction]:
         if self.nonce_info is None:
@@ -162,37 +179,40 @@ class Transaction:
         return [nonce_instruction, *self.instructions]
 
     def _current_message_state(self) -> tuple[Any, ...]:
+        instructions = self._effective_instructions()
         instruction_state = tuple(
             (
-                bytes(instruction.program_id),
-                bytes(instruction.data),
+                instruction.program_id._bytes
+                if isinstance(instruction.program_id, PublicKey)
+                else bytes(instruction.program_id),
+                instruction.data,
                 tuple(
                     (
-                        bytes(_meta_public_key(meta)),
+                        _meta_public_key(meta)._bytes,
                         meta.is_signer,
                         meta.is_writable,
                     )
                     for meta in instruction.keys
                 ),
             )
-            for instruction in self._effective_instructions()
+            for instruction in instructions
         )
         return (
-            bytes(self.fee_payer) if self.fee_payer is not None else None,
+            self.fee_payer._bytes if self.fee_payer is not None else None,
             self.recent_blockhash,
             instruction_state,
-            tuple(bytes(pair.public_key) for pair in self.signatures),
+            tuple(pair.public_key._bytes for pair in self.signatures),
         )
 
     def _message_and_signatures(self) -> Message:
-        if self.nonce_info:
+        if self.nonce_info is not None:
             self.recent_blockhash = self.nonce_info.nonce
 
-        instructions = self._effective_instructions()
         current_state = self._current_message_state()
         if self._message is not None and current_state == self._message_cache_state:
             return self._message
 
+        instructions = self._effective_instructions()
         if not instructions:
             raise ValueError("Transaction has no instructions")
         if not self.recent_blockhash:
@@ -209,60 +229,72 @@ class Transaction:
             instructions,
             signer_public_keys,
         )
-        signed_metas = [meta for meta in metas if meta.is_signer]
-        unsigned_metas = [meta for meta in metas if not meta.is_signer]
-        ordered_metas = [*signed_metas, *unsigned_metas]
+
+        num_signed = 0
+        num_readonly_signed = 0
+        num_readonly_unsigned = 0
+        for meta in metas:
+            if meta.is_signer:
+                num_signed += 1
+                if not meta.is_writable:
+                    num_readonly_signed += 1
+            elif not meta.is_writable:
+                num_readonly_unsigned += 1
 
         signature_by_key = {pair.public_key: pair.signature for pair in self.signatures}
         self.signatures = [
             PKSigPair(
-                public_key=_meta_public_key(meta),
-                signature=signature_by_key.get(_meta_public_key(meta)),
+                public_key=metas[i].public_key,  # type: ignore[arg-type]
+                signature=signature_by_key.get(metas[i].public_key),  # type: ignore[arg-type]
             )
-            for meta in signed_metas
+            for i in range(num_signed)
         ]
 
-        account_keys = [_meta_public_key(meta) for meta in ordered_metas]
-        account_indices = {
-            public_key: index for index, public_key in enumerate(account_keys)
-        }
+        account_keys: list[PublicKey] = [meta.public_key for meta in metas]  # type: ignore[misc]
+        account_indices = {pk: idx for idx, pk in enumerate(account_keys)}
         compiled_instructions = [
             CompiledInstruction(
-                accounts=[
+                accounts=bytes(
                     account_indices[_meta_public_key(meta)] for meta in instruction.keys
-                ],
+                ),
                 program_id_index=account_indices[instruction.program_id],
-                data=b58encode(instruction.data),
+                data=instruction.data
+                if type(instruction.data) is bytes
+                else bytes(instruction.data),
             )
             for instruction in instructions
         ]
         message = Message(
             header=MessageHeader(
-                num_required_signatures=len(signed_metas),
-                num_readonly_signed_accounts=sum(
-                    not meta.is_writable for meta in signed_metas
-                ),
-                num_readonly_unsigned_accounts=sum(
-                    not meta.is_writable for meta in unsigned_metas
-                ),
+                num_required_signatures=num_signed,
+                num_readonly_signed_accounts=num_readonly_signed,
+                num_readonly_unsigned_accounts=num_readonly_unsigned,
             ),
             account_keys=account_keys,
             instructions=compiled_instructions,
             recent_blockhash=self.recent_blockhash,
         )
         self._message = message
+        self._message_bytes = None
+        self._trusted_sigs = None
         self._message_cache_state = self._current_message_state()
         return message
 
+    def _serialized_message(self) -> tuple[Message, bytes]:
+        message = self._message_and_signatures()
+        if self._message_bytes is None:
+            self._message_bytes = message.serialize()
+        return message, self._message_bytes
+
     def compile_transaction(self) -> bytes:
-        return self._message_and_signatures().serialize()
+        _, msg_bytes = self._serialized_message()
+        return msg_bytes
 
     def serialize_message(self) -> bytes:
         return self.compile_transaction()
 
     def sign(self, signatures: list[bytes] | None = None) -> None:
-        sign_data = self.compile_transaction()
-        keypairs = [signer for signer in self.signers if isinstance(signer, Keypair)]
+        _, sign_data = self._serialized_message()
 
         if signatures is not None:
             if len(signatures) != len(self.signers):
@@ -273,12 +305,24 @@ class Transaction:
                 self.add_signature(_public_key(signer), signature, sign_data)
             return
 
-        for signer in keypairs:
-            self.add_signature(
-                signer.public_key,
-                signer.sign(sign_data).signature,
+        sig_by_key = {pair.public_key: pair for pair in self.signatures}
+        all_signed_fresh = True
+        for signer in self.signers:
+            if isinstance(signer, Keypair):
+                pair = sig_by_key.get(signer.public_key)
+                if pair is None:
+                    raise ValueError("Public key is not a required transaction signer")
+                pair.signature = signer.sign(sign_data).signature
+            else:
+                all_signed_fresh = False
+
+        if all_signed_fresh:
+            self._trusted_sigs = (
                 sign_data,
+                tuple(pair.signature for pair in self.signatures),
             )
+        else:
+            self._trusted_sigs = None
 
     def add_signature(
         self,
@@ -286,12 +330,12 @@ class Transaction:
         signature: bytes,
         signed_data: bytes | None = None,
     ) -> None:
-        if len(signature) != 64:
+        if len(signature) != SIGNATURE_LENGTH:
             raise ValueError("Signature must contain 64 bytes")
         if signed_data is None:
             signed_data = self.compile_transaction()
         try:
-            VerifyKey(bytes(public_key)).verify(signed_data, signature)
+            VerifyKey(public_key._bytes).verify(signed_data, signature)
         except BadSignatureError as error:
             raise ValueError(
                 "Signature does not match the transaction message"
@@ -300,6 +344,7 @@ class Transaction:
         for pair in self.signatures:
             if pair.public_key == public_key:
                 pair.signature = signature
+                self._trusted_sigs = None
                 return
         raise ValueError("Public key is not a required transaction signer")
 
@@ -307,10 +352,11 @@ class Transaction:
         if signed_data is None:
             signed_data = self.compile_transaction()
         for pair in self.signatures:
-            if pair.signature is None:
+            sig = pair.signature
+            if sig is None or len(sig) != SIGNATURE_LENGTH:
                 return False
             try:
-                VerifyKey(bytes(pair.public_key)).verify(signed_data, pair.signature)
+                VerifyKey(pair.public_key._bytes).verify(signed_data, sig)
             except (BadSignatureError, TypeError, ValueError):
                 return False
         return True
@@ -319,10 +365,13 @@ class Transaction:
         if signed_data is None:
             signed_data = self.compile_transaction()
         for pair in self.signatures:
-            if pair.signature is None:
+            sig = pair.signature
+            if sig is None:
                 continue
+            if len(sig) != SIGNATURE_LENGTH:
+                return False
             try:
-                VerifyKey(bytes(pair.public_key)).verify(signed_data, pair.signature)
+                VerifyKey(pair.public_key._bytes).verify(signed_data, sig)
             except (BadSignatureError, TypeError, ValueError):
                 return False
         return True
@@ -332,42 +381,46 @@ class Transaction:
         require_all_signatures: bool = True,
         verify_signatures: bool = True,
     ) -> bytes:
-        message = self._message_and_signatures()
-        sign_data = message.serialize()
-        if require_all_signatures and any(
-            pair.signature is None for pair in self.signatures
-        ):
+        message, sign_data = self._serialized_message()
+        message.sanitize()
+
+        sigs = self.signatures
+        if len(sigs) != message.header.num_required_signatures:
+            raise ValueError("Signature count does not match message header")
+
+        if require_all_signatures and any(pair.signature is None for pair in sigs):
             raise ValueError("Transaction is missing one or more signatures")
+
         if verify_signatures:
-            signatures_are_valid = (
-                self.verify_signatures(sign_data)
-                if require_all_signatures
-                else self.verify_present_signatures(sign_data)
-            )
-            if not signatures_are_valid:
-                raise ValueError("Transaction signatures are invalid or incomplete")
+            current_sig_tuple = tuple(pair.signature for pair in sigs)
+            trusted = self._trusted_sigs
+            if trusted is None or trusted != (sign_data, current_sig_tuple):
+                signatures_are_valid = (
+                    self.verify_signatures(sign_data)
+                    if require_all_signatures
+                    else self.verify_present_signatures(sign_data)
+                )
+                if not signatures_are_valid:
+                    raise ValueError("Transaction signatures are invalid or incomplete")
+                self._trusted_sigs = (sign_data, current_sig_tuple)
 
-        wire_transaction = bytes(self._to_solders(message))
+        out = bytearray()
+        _append_shortvec(out, len(sigs))
+        for pair in sigs:
+            sig = pair.signature
+            if sig is None:
+                out.extend(DEFAULT_SIGNATURE)
+            else:
+                if len(sig) != SIGNATURE_LENGTH:
+                    raise ValueError("Each transaction signature must contain 64 bytes")
+                out.extend(sig)
+        out.extend(sign_data)
 
-        if len(wire_transaction) > PACKET_DATA_SIZE:
+        if len(out) > PACKET_DATA_SIZE:
             raise ValueError(
                 f"Transaction exceeds the {PACKET_DATA_SIZE}-byte packet limit"
             )
-        return wire_transaction
-
-    def to_solders(self) -> SoldersTransaction:
-        """Return a native transaction for fast, canonical serialization."""
-
-        return self._to_solders(self._message_and_signatures())
-
-    def _to_solders(self, message: Message) -> SoldersTransaction:
-        signatures = [
-            SoldersSignature.from_bytes(pair.signature or DEFAULT_SIGNATURE)
-            for pair in self.signatures
-        ]
-        transaction = SoldersTransaction.populate(message.to_solders(), signatures)
-        transaction.sanitize()
-        return transaction
+        return bytes(out)
 
     def add_instructions(self, *instructions: Instruction) -> Transaction:
         if not all(
@@ -393,11 +446,11 @@ class Transaction:
                 f"Expected {required} transaction signatures, "
                 f"received {len(signature_values)}"
             )
-        decoded_signatures = []
+        decoded_signatures: list[PKSigPair] = []
         for index in range(required):
             value = signature_values[index]
             signature = b58decode(value) if isinstance(value, str) else bytes(value)
-            if len(signature) != 64:
+            if len(signature) != SIGNATURE_LENGTH:
                 raise ValueError("Each transaction signature must contain 64 bytes")
             decoded_signatures.append(
                 PKSigPair(
@@ -406,7 +459,7 @@ class Transaction:
                 )
             )
 
-        instructions = []
+        instructions: list[Instruction] = []
         for compiled in message.instructions:
             keys = [
                 AccountMeta(
@@ -420,7 +473,9 @@ class Transaction:
                 Instruction(
                     keys=keys,
                     program_id=message.account_keys[compiled.program_id_index],
-                    data=b58decode(compiled.data),
+                    data=compiled.data
+                    if type(compiled.data) is bytes
+                    else bytes(compiled.data),
                 )
             )
 
@@ -435,12 +490,52 @@ class Transaction:
             instructions=instructions,
             signers=signers or [],
         )
-        # Preserve the exact compiled message while the reconstructed public
-        # transaction state remains unchanged. Valid messages may contain
-        # unused static accounts that cannot be inferred from instructions.
+        # Preserve the exact compiled message while reconstructed public state
+        # remains unchanged (handles unused static accounts and empty messages).
         transaction._message = message
         transaction._message_cache_state = transaction._current_message_state()
         return transaction
+
+    @classmethod
+    def _from_buffer(
+        cls,
+        buffer: bytes,
+        signers: list[Keypair] | None = None,
+        *,
+        sanitize: bool = True,
+    ) -> Transaction:
+        if not isinstance(buffer, bytes):
+            raise TypeError("Buffer must be a bytes object")
+        if not buffer:
+            raise ValueError("Transaction buffer is empty")
+        if len(buffer) > PACKET_DATA_SIZE:
+            raise ValueError(
+                f"Transaction exceeds the {PACKET_DATA_SIZE}-byte packet limit"
+            )
+
+        sig_count, offset = decode_length_at(buffer, 0)
+        sigs_end = offset + sig_count * SIGNATURE_LENGTH
+        if sigs_end > len(buffer):
+            raise ValueError("Transaction buffer ended inside signatures")
+
+        signatures = [
+            buffer[pos : pos + SIGNATURE_LENGTH]
+            for pos in range(offset, sigs_end, SIGNATURE_LENGTH)
+        ]
+
+        message, end_offset = Message._from_buffer_at(
+            buffer, sigs_end, sanitize=sanitize
+        )
+        if end_offset != len(buffer):
+            raise ValueError("Trailing bytes after legacy transaction")
+        if sig_count != message.header.num_required_signatures:
+            raise ValueError(
+                f"Signature count ({sig_count}) does not match "
+                f"header.num_required_signatures ({message.header.num_required_signatures})"
+            )
+        tx = cls.populate(message, signatures, signers)
+        tx._message_bytes = buffer[sigs_end:end_offset]
+        return tx
 
     @classmethod
     def from_buffer(
@@ -448,19 +543,4 @@ class Transaction:
         buffer: bytes,
         signers: list[Keypair] | None = None,
     ) -> Transaction:
-        if not isinstance(buffer, bytes):
-            raise TypeError("Buffer must be a bytes object")
-
-        if not buffer:
-            raise ValueError("Transaction buffer is empty")
-        if len(buffer) > PACKET_DATA_SIZE:
-            raise ValueError(
-                f"Transaction exceeds the {PACKET_DATA_SIZE}-byte packet limit"
-            )
-        transaction = SoldersTransaction.from_bytes(buffer)
-        transaction.sanitize()
-        return cls.populate(
-            Message.from_solders(transaction.message),
-            [bytes(signature) for signature in transaction.signatures],
-            signers,
-        )
+        return cls._from_buffer(buffer, signers=signers, sanitize=True)

@@ -1,0 +1,91 @@
+---
+title: WebSocket PubSub Client
+description: Stream real-time Solana slots, account changes, logs, programs, blocks, and instant signature confirmations over a multiplexed pure-Python WebSocket connection.
+---
+
+import { Callout } from 'nextra/components'
+import { Code } from '../../components/Code'
+
+# WebSocket PubSub Client
+
+`AsyncWebSocketClient` provides a **single-connection multiplexed** WebSocket client for Solana's JSON-RPC PubSub API. Multiple subscriptions share one socket, each with its own independent `asyncio.Queue` and automatic unsubscribe on context exit.
+
+## Automatic Endpoint Normalization
+
+Pass either a `ws://`/`wss://` URL or a regular HTTP(S) RPC URL — Solathon converts it automatically (including mapping local `http://127.0.0.1:8899` to `ws://127.0.0.1:8900`):
+
+<Code>
+```python
+from solathon import AsyncWebSocketClient
+
+ws = AsyncWebSocketClient("https://api.devnet.solana.com")
+# Automatically connects to wss://api.devnet.solana.com
+```
+</Code>
+
+## Multiplexed Subscriptions
+
+Open slot, account, and log streams simultaneously over one WebSocket connection:
+
+<Code>
+```python
+import asyncio
+from solathon import AsyncWebSocketClient, PublicKey
+
+wallet = PublicKey("B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai")
+
+
+async def monitor() -> None:
+    async with AsyncWebSocketClient("https://api.devnet.solana.com") as ws:
+        async with (
+            await ws.slot_subscribe() as slots,
+            await ws.account_subscribe(wallet, commitment="confirmed") as account,
+            await ws.logs_subscribe(wallet, commitment="confirmed") as logs,
+        ):
+            slot_event = await slots.recv(timeout=10.0)
+            print("Current slot:", slot_event["slot"])
+
+            async for log_event in logs:
+                print("Transaction signature:", log_event["value"]["signature"])
+                break
+
+
+asyncio.run(monitor())
+```
+</Code>
+
+## Instant Signature Confirmation
+
+Use `confirm_signature()` to await on-chain transaction confirmation directly via `signatureSubscribe` without HTTP polling latency:
+
+<Code>
+```python
+async with AsyncWebSocketClient("https://api.devnet.solana.com") as ws:
+    notification = await ws.confirm_signature(
+        signature,
+        commitment="confirmed",
+        timeout=30.0,
+    )
+    print("Confirmed in slot:", notification["context"]["slot"])
+```
+</Code>
+
+## Supported PubSub Methods
+
+| Method | Solana RPC Subscription | Description |
+| --- | --- | --- |
+| `account_subscribe(public_key, ...)` | `accountSubscribe` | Stream lamport & data updates for one account |
+| `block_subscribe(filter_, ...)` | `blockSubscribe` | Stream confirmed/finalized blocks (validator opt-in) |
+| `logs_subscribe(filter_, ...)` | `logsSubscribe` | Stream logs for `"all"`, `"allWithVotes"`, or a `PublicKey` |
+| `program_subscribe(program_id, ...)` | `programSubscribe` | Stream account updates owned by a program (supports filters) |
+| `root_subscribe()` | `rootSubscribe` | Stream validator root slot advances |
+| `signature_subscribe(signature, ...)` | `signatureSubscribe` | Stream status notifications for a transaction signature |
+| `slot_subscribe()` | `slotSubscribe` | Stream slot processing notifications |
+| `slots_updates_subscribe()` | `slotsUpdatesSubscribe` | Stream detailed slot lifecycle events |
+| `vote_subscribe()` | `voteSubscribe` | Stream gossip validator votes (validator opt-in) |
+
+<Callout type="tip">
+  Every subscription object supports both `await sub.recv(timeout=...)` and
+  `async for event in sub:`. Exiting the `async with` block automatically sends
+  the matching `*Unsubscribe` RPC message.
+</Callout>

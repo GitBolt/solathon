@@ -1,3 +1,4 @@
 export default {
-  functions: 'Functions'
+  functions: 'Utility Functions',
+  borsh: 'Borsh & Anchor'
 }

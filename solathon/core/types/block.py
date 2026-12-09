@@ -15,6 +15,13 @@ class HeaderType(TypedDict):
 
 
 class Header:
+    __slots__ = (
+        "raw",
+        "num_readonly_signed_accounts",
+        "num_readonly_unsigned_accounts",
+        "num_required_signatures",
+    )
+
     def __init__(self, response: HeaderType) -> None:
         self.raw = response
         self.num_readonly_signed_accounts = response["numReadonlySignedAccounts"]
@@ -40,6 +47,17 @@ class Instruction:
     """
     Convert Instruction JSON to Class
     """
+
+    __slots__ = (
+        "raw",
+        "accounts",
+        "data",
+        "program_id_index",
+        "program",
+        "program_id",
+        "parsed",
+        "stack_height",
+    )
 
     def __init__(self, response: InstructionType) -> None:
         self.raw = response
@@ -72,6 +90,17 @@ class Message:
     """
     Convert Message JSON to Class
     """
+
+    __slots__ = (
+        "raw",
+        "account_key_details",
+        "account_keys",
+        "header",
+        "instructions",
+        "recent_blockhash",
+        "address_table_lookups",
+        "transaction_config",
+    )
 
     def __init__(self, response: MessageType) -> None:
         self.raw = response
@@ -136,6 +165,8 @@ class Transaction:
     Convert Transaction JSON to Class
     """
 
+    __slots__ = ("raw", "message", "signatures")
+
     def __init__(self, response: TransactionType) -> None:
         self.raw = response
         self.message = Message(response["message"])
@@ -171,6 +202,27 @@ class Meta:
     """
     Convert Meta JSON to Class
     """
+
+    __slots__ = (
+        "raw",
+        "err",
+        "fee",
+        "inner_instructions",
+        "log_messages",
+        "post_balances",
+        "post_token_balances",
+        "pre_balances",
+        "pre_token_balances",
+        "rewards",
+        "loaded_addresses",
+        "loaded_writable_addresses",
+        "loaded_readonly_addresses",
+        "return_data",
+        "compute_units_consumed",
+        "cost_units",
+        "loaded_accounts_data_size",
+        "status",
+    )
 
     def __init__(self, response: MetaType) -> None:
         self.raw = response
@@ -218,6 +270,8 @@ class TransactionElement:
     Convert Transaction JSON to Class
     """
 
+    __slots__ = ("raw", "meta", "transaction", "block_time", "slot", "version")
+
     def __init__(self, response: TransactionElementType) -> None:
         self.raw = response
         meta = response.get("meta")
@@ -252,6 +306,19 @@ class Block:
     Convert Block JSON to Class
     """
 
+    __slots__ = (
+        "raw",
+        "block_height",
+        "block_time",
+        "blockhash",
+        "parent_slot",
+        "previous_blockhash",
+        "transactions",
+        "signatures",
+        "rewards",
+        "num_reward_partitions",
+    )
+
     def __init__(self, response: BlockType) -> None:
         self.raw = response
         self.block_height = response.get("blockHeight")
@@ -285,6 +352,8 @@ class Range:
     Convert Range JSON to Class
     """
 
+    __slots__ = ("raw", "first_slot", "last_slot")
+
     def __init__(self, response: RangeType) -> None:
         self.raw = response
         self.first_slot = response["firstSlot"]
@@ -307,6 +376,8 @@ class BlockProduction:
     """
     Convert Block Production JSON to Class
     """
+
+    __slots__ = ("raw", "context", "by_identity", "range")
 
     def __init__(self, response: BlockProductionType) -> None:
         self.raw = response
@@ -334,6 +405,8 @@ class BlockCommitment:
     Convert Block Commitment JSON to Class
     """
 
+    __slots__ = ("raw", "commitment", "total_stake")
+
     def __init__(self, response: BlockCommitmentType) -> None:
         self.raw = response
         self.commitment = response["commitment"]
@@ -355,6 +428,8 @@ class FeeCalculator:
     """
     Convert Fee Calculator JSON to Class
     """
+
+    __slots__ = ("raw", "lamports_per_signature")
 
     def __init__(self, response: FeeCalculatorType) -> None:
         self.raw = response
@@ -378,6 +453,14 @@ class BlockHash:
     """
     Convert Block Hash JSON to Class
     """
+
+    __slots__ = (
+        "raw",
+        "blockhash",
+        "last_valid_block_height",
+        "context",
+        "fee_calculator",
+    )
 
     def __init__(self, response: BlockHashType) -> None:
         self.raw = response

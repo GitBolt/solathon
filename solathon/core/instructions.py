@@ -13,9 +13,11 @@ from .layouts import (
 )
 
 MEMO_PROGRAM_ID = PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+MEMO_V1_PROGRAM_ID = PublicKey("Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo")
+NONCE_ACCOUNT_LENGTH = 80
 
 
-@dataclass
+@dataclass(slots=True)
 class AccountMeta:
     public_key: PublicKey | str
     is_signer: bool
@@ -29,9 +31,9 @@ class AccountMeta:
 class Instruction(NamedTuple):
     keys: list[AccountMeta]
     program_id: PublicKey
-    data: bytes = bytes(0)
+    data: bytes = b""
 
-    def _to_json(self):
+    def _to_json(self) -> dict:
         return {
             "keys": [
                 {
@@ -285,6 +287,28 @@ def initialize_nonce_account(
     )
 
 
+def create_nonce_account(
+    from_public_key: PublicKey,
+    nonce_public_key: PublicKey,
+    authority_public_key: PublicKey,
+    lamports: int,
+) -> list[Instruction]:
+    """Return the two instructions needed to create and initialize a nonce account."""
+    return [
+        create_account(
+            from_public_key=from_public_key,
+            new_account_public_key=nonce_public_key,
+            lamports=lamports,
+            space=NONCE_ACCOUNT_LENGTH,
+            program_id=SYSTEM_PROGRAM_ID,
+        ),
+        initialize_nonce_account(
+            nonce_public_key=nonce_public_key,
+            authority_public_key=authority_public_key,
+        ),
+    ]
+
+
 def authorize_nonce_account(
     nonce_public_key: PublicKey,
     authority_public_key: PublicKey,
@@ -305,7 +329,6 @@ def authorize_nonce_account(
 
 def upgrade_nonce_account(nonce_public_key: PublicKey) -> Instruction:
     """Upgrade a legacy durable-nonce account to the current format."""
-
     return Instruction(
         keys=[AccountMeta(nonce_public_key, is_signer=False, is_writable=True)],
         program_id=SYSTEM_PROGRAM_ID,
@@ -320,14 +343,7 @@ def create_account_allow_prefund(
     program_id: PublicKey,
     payer_public_key: PublicKey | None = None,
 ) -> Instruction:
-    """Create an account even when its address already holds lamports.
-
-    If ``payer_public_key`` is omitted, the destination must already be
-    sufficiently funded and the instruction encodes a funding amount of zero.
-    This instruction requires a current Agave runtime that supports system
-    instruction 13.
-    """
-
+    """Create an account even when its address already holds lamports."""
     keys = [AccountMeta(new_account_public_key, is_signer=True, is_writable=True)]
     if payer_public_key is not None:
         keys.append(AccountMeta(payer_public_key, is_signer=True, is_writable=True))
@@ -341,3 +357,46 @@ def create_account_allow_prefund(
             program_id=program_id,
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class NonceAccount:
+    """Decoded on-chain durable nonce account state (80 bytes)."""
+
+    version: int
+    state: int
+    authorized_pubkey: PublicKey
+    nonce: str
+    fee_calculator_lamports_per_signature: int
+
+    @property
+    def is_initialized(self) -> bool:
+        return self.state == 1
+
+    @classmethod
+    def from_account_data(cls, data: bytes | bytearray | memoryview) -> NonceAccount:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("Nonce account data must be bytes-like")
+        raw = bytes(data) if type(data) is not bytes else data
+        if len(raw) < NONCE_ACCOUNT_LENGTH:
+            raise ValueError(
+                f"Nonce account data must contain at least {NONCE_ACCOUNT_LENGTH} bytes"
+            )
+        version = int.from_bytes(raw[0:4], "little")
+        state = int.from_bytes(raw[4:8], "little")
+        if version not in (0, 1):
+            raise ValueError(f"Unsupported nonce account version: {version}")
+        if state not in (0, 1):
+            raise ValueError(f"Invalid nonce account state: {state}")
+        authorized = PublicKey._from_trusted_bytes(raw[8:40])
+        from .base58 import b58encode_str
+
+        nonce = b58encode_str(raw[40:72])
+        fee_lps = int.from_bytes(raw[72:80], "little")
+        return cls(
+            version=version,
+            state=state,
+            authorized_pubkey=authorized,
+            nonce=nonce,
+            fee_calculator_lamports_per_signature=fee_lps,
+        )

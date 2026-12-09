@@ -28,6 +28,25 @@ class ClusterNode:
     Convert Cluster Node Information JSON to Class
     """
 
+    __slots__ = (
+        "raw",
+        "pubkey",
+        "gossip",
+        "tpu",
+        "rpc",
+        "version",
+        "feature_set",
+        "shred_version",
+        "client_id",
+        "pubsub",
+        "serve_repair",
+        "tpu_forwards",
+        "tpu_forwards_quic",
+        "tpu_quic",
+        "tpu_vote",
+        "tvu",
+    )
+
     def __init__(self, response: ClusterNodeType) -> None:
         self.raw = response
         self.pubkey = response["pubkey"]

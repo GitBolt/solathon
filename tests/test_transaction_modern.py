@@ -1,24 +1,17 @@
 import base64
 
 import pytest
-from base58 import b58decode
-from solders.hash import Hash
-from solders.instruction import CompiledInstruction as SoldersCompiledInstruction
-from solders.message import Message as SoldersMessage
-from solders.system_program import (
-    advance_nonce_account as solders_advance_nonce_account,
-)
-from solders.system_program import transfer as solders_transfer
-from solders.transaction import Transaction as SoldersTransaction
 
 from solathon import NonceInformation, PrivateKey
+from solathon.core.base58 import b58encode_str
 from solathon.core.instructions import (
     AccountMeta,
     Instruction,
     advance_nonce_account,
     transfer,
 )
-from solathon.core.layouts import SYSTEM_PROGRAM_ID
+from solathon.core.layouts import SYSTEM_PROGRAM_ID, SYSVAR_RECENT_BLOCKHASHES_ID
+from solathon.core.message import CompiledInstruction, Message, MessageHeader
 from solathon.keypair import Keypair
 from solathon.publickey import PublicKey
 from solathon.transaction import DEFAULT_SIGNATURE, Transaction
@@ -26,8 +19,8 @@ from solathon.transaction import DEFAULT_SIGNATURE, Transaction
 GOLDEN_LEGACY_TRANSACTION = "AUHlvMM1AURr4qS5CNbBph98Ra7JROvtdEcEUlxdJ/wP0CMeIINvkilGgCwWkZN8eePexkNtfU4tT7pzf4MPiA0BAAEDA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbggISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+PwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcBAgIAAQwCAAAAFc1bBwAAAAA="
 
 
-def _blockhash() -> str:
-    return str(Hash.from_bytes(bytes([7]) * 32))
+def _blockhash(byte: int = 7) -> str:
+    return b58encode_str(bytes([byte]) * 32)
 
 
 def test_legacy_transaction_matches_fixed_wire_vector() -> None:
@@ -44,7 +37,7 @@ def test_legacy_transaction_matches_fixed_wire_vector() -> None:
     wire = transaction.serialize()
 
     assert base64.b64encode(wire).decode() == GOLDEN_LEGACY_TRANSACTION
-    assert bytes(SoldersTransaction.from_bytes(wire)) == wire
+    assert Transaction.from_buffer(wire).serialize() == wire
 
 
 def test_legacy_round_trip_preserves_signatures_and_message() -> None:
@@ -56,11 +49,11 @@ def test_legacy_round_trip_preserves_signatures_and_message() -> None:
     assert transaction.fee_payer == Keypair(bytes(range(32))).public_key
 
 
-def test_durable_nonce_instruction_is_first_and_matches_solders() -> None:
+def test_durable_nonce_instruction_is_first_and_canonical() -> None:
     payer = Keypair(bytes(range(32)))
     nonce_account = PublicKey(bytes([8]) * 32)
     recipient = PublicKey(bytes(range(32, 64)))
-    durable_nonce = str(Hash.from_bytes(bytes([9]) * 32))
+    durable_nonce = _blockhash(9)
     nonce_instruction = advance_nonce_account(nonce_account, payer.public_key)
     payment = transfer(payer.public_key, recipient, 123)
     transaction = Transaction(
@@ -70,30 +63,19 @@ def test_durable_nonce_instruction_is_first_and_matches_solders() -> None:
         instructions=[payment],
     )
 
-    native_nonce_instruction = solders_advance_nonce_account(
-        {
-            "nonce_pubkey": nonce_account.to_solders(),
-            "authorized_pubkey": payer.public_key.to_solders(),
-        }
-    )
-    native_payment = solders_transfer(
-        {
-            "from_pubkey": payer.public_key.to_solders(),
-            "to_pubkey": recipient.to_solders(),
-            "lamports": 123,
-        }
-    )
-
     message = transaction._message_and_signatures()
     first, second = message.instructions
     assert message.recent_blockhash == durable_nonce
-    assert b58decode(first.data) == bytes(native_nonce_instruction.data)
-    assert [message.account_keys[index].to_solders() for index in first.accounts] == [
-        meta.pubkey for meta in native_nonce_instruction.accounts
+    assert first.data == (4).to_bytes(4, "little")
+    assert [message.account_keys[index] for index in first.accounts] == [
+        nonce_account,
+        SYSVAR_RECENT_BLOCKHASHES_ID,
+        payer.public_key,
     ]
-    assert b58decode(second.data) == bytes(native_payment.data)
-    assert [message.account_keys[index].to_solders() for index in second.accounts] == [
-        meta.pubkey for meta in native_payment.accounts
+    assert second.data == (2).to_bytes(4, "little") + (123).to_bytes(8, "little")
+    assert [message.account_keys[index] for index in second.accounts] == [
+        payer.public_key,
+        recipient,
     ]
     assert transaction.instructions == [payment]
     transaction.sign()
@@ -103,7 +85,7 @@ def test_durable_nonce_instruction_is_first_and_matches_solders() -> None:
 def test_nonce_information_rejects_noncanonical_advance_instruction() -> None:
     authority = Keypair(bytes(range(32)))
     nonce_account = PublicKey(bytes([8]) * 32)
-    durable_nonce = str(Hash.from_bytes(bytes([9]) * 32))
+    durable_nonce = _blockhash(9)
 
     with pytest.raises(ValueError, match="AdvanceNonceAccount instruction"):
         NonceInformation(
@@ -122,20 +104,15 @@ def test_legacy_round_trip_preserves_unused_static_accounts() -> None:
     recipient = PublicKey(bytes(range(32, 64)))
     unused = PublicKey(bytes([9]) * 32)
     payment = transfer(payer.public_key, recipient, 1)
-    message = SoldersMessage.new_with_compiled_instructions(
-        1,
-        0,
-        2,
-        [
-            payer.public_key.to_solders(),
-            recipient.to_solders(),
-            SYSTEM_PROGRAM_ID.to_solders(),
-            unused.to_solders(),
-        ],
-        Hash.default(),
-        [SoldersCompiledInstruction(2, payment.data, bytes([0, 1]))],
+    message = Message(
+        header=MessageHeader(1, 0, 2),
+        account_keys=[payer.public_key, recipient, SYSTEM_PROGRAM_ID, unused],
+        instructions=[CompiledInstruction(bytes([0, 1]), 2, payment.data)],
+        recent_blockhash=_blockhash(0),
     )
-    wire = bytes(SoldersTransaction([payer.to_solders()], message, Hash.default()))
+    msg_bytes = message.serialize()
+    sig = payer.sign(msg_bytes).signature
+    wire = b"\x01" + sig + msg_bytes
 
     transaction = Transaction.from_buffer(wire)
 
@@ -146,10 +123,15 @@ def test_legacy_round_trip_preserves_unused_static_accounts() -> None:
 
 def test_legacy_round_trip_preserves_valid_empty_instruction_message() -> None:
     payer = Keypair(bytes(range(32)))
-    message = SoldersMessage.new_with_blockhash(
-        [], payer.public_key.to_solders(), Hash.default()
+    message = Message(
+        header=MessageHeader(1, 0, 0),
+        account_keys=[payer.public_key],
+        instructions=[],
+        recent_blockhash=_blockhash(0),
     )
-    wire = bytes(SoldersTransaction([payer.to_solders()], message, Hash.default()))
+    msg_bytes = message.serialize()
+    sig = payer.sign(msg_bytes).signature
+    wire = b"\x01" + sig + msg_bytes
 
     transaction = Transaction.from_buffer(wire)
 
@@ -227,8 +209,9 @@ def test_instruction_signer_is_required_even_when_keypair_is_absent() -> None:
     with pytest.raises(ValueError, match="missing"):
         transaction.serialize()
     partial = transaction.serialize(require_all_signatures=False)
-    parsed = SoldersTransaction.from_bytes(partial)
-    assert bytes(parsed.signatures[1]) == DEFAULT_SIGNATURE
+    parsed = Transaction.from_buffer(partial)
+    assert parsed.signatures[1].signature is None
+    assert partial[1 + 64 : 1 + 128] == DEFAULT_SIGNATURE
 
 
 def test_transaction_rejects_empty_and_malformed_inputs() -> None:

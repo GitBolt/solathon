@@ -1,6 +1,6 @@
 ---
-title: Versioned Transactions
-description: Compile and sign Solana v0 and forward-compatible v1 transactions.
+title: Versioned Transactions (v0 & v1)
+description: Pure-Python compilation, signing, and wire serialization for Solana v0 Address Lookup Table transactions and SIMD-0385 v1 transactions.
 ---
 
 import { Callout } from 'nextra/components'
@@ -8,14 +8,11 @@ import { Code } from '../../components/Code'
 
 # Versioned Transactions
 
-Solathon delegates versioned message compilation, validation, signatures, and
-wire encoding to solders. `VersionedTransaction` accepts `MessageV0` and
-`MessageV1` plus either Solathon or solders keypairs.
+Solathon 3 implements **100% pure-Python** compilation, canonical account ordering, sanitization, signing, and binary wire serialization for both **v0 (Address Lookup Tables)** and **experimental SIMD-0385 v1** transactions — with zero `solders` or Rust dependencies.
 
-## Version 0
+## Version 0 with Address Lookup Tables
 
-Version 0 supports Address Lookup Tables (ALTs) and keeps the 1,232-byte packet
-limit.
+Version 0 compresses non-signer, non-program account addresses through on-chain Address Lookup Tables (ALTs) while keeping the 1,232-byte UDP packet limit:
 
 <Code>
 ```python
@@ -23,12 +20,17 @@ from solathon import Client, Keypair, MessageV0, VersionedTransaction
 
 sender = Keypair.from_file("~/.config/solana/id.json")
 
-with Client(endpoint) as client:
+with Client("https://api.devnet.solana.com") as client:
+    lookup_table = client.get_address_lookup_table(
+        lookup_table_address,
+        commitment="confirmed",
+    )
     latest = client.get_latest_blockhash(commitment="confirmed")
     message = MessageV0.compile(
         payer=sender.public_key,
-        instructions=[instruction],
+        instructions=instructions,
         recent_blockhash=latest.blockhash,
+        lookup_tables=[lookup_table],
     )
     transaction = VersionedTransaction(message, signers=[sender])
     signature = client.send_and_confirm_transaction(
@@ -39,44 +41,21 @@ with Client(endpoint) as client:
 ```
 </Code>
 
-Load an ALT's base64 RPC data before passing it to the compiler:
+You can also decode raw ALT metadata (deactivation slot, authority, active status) directly via `AddressLookupTableState.deserialize(raw_bytes)`.
 
-<Code>
-```python
-import base64
+## Version 1 (SIMD-0385)
 
-from solathon import AddressLookupTableAccount
-
-account = client.get_account_info(lookup_table_address, encoding="base64")
-table_data = base64.b64decode(account.data[0], validate=True)
-lookup_table = AddressLookupTableAccount.from_account_data(
-    lookup_table_address,
-    table_data,
-)
-
-message = MessageV0.compile(
-    payer=sender.public_key,
-    instructions=instructions,
-    recent_blockhash=latest.blockhash,
-    lookup_tables=[lookup_table],
-)
-```
-</Code>
-
-## Version 1
-
-Version 1 is a forward-compatible implementation of Solana's larger
-transaction format. It supports up to 4,096 wire bytes and 64 inline accounts,
-but it does **not** support Address Lookup Tables.
+Version 1 expands the transaction limit to **4,096 wire bytes** and **64 inline accounts**, drops Address Lookup Tables, and embeds compute limits and flat lamport priority fees directly in `TransactionConfig`:
 
 <Code>
 ```python
 from solathon import MessageV1, TransactionConfig, VersionedTransaction
 
 config = TransactionConfig(
-    priority_fee=5_000,
+    priority_fee=5_000,               # total lamports (not micro-lamports/CU)
     compute_unit_limit=300_000,
     loaded_accounts_data_size_limit=128_000,
+    heap_size=65_536,                 # optional, multiple of 1024 (32KB..256KB)
 )
 message = MessageV1.compile(
     payer=sender.public_key,
@@ -85,32 +64,29 @@ message = MessageV1.compile(
     config=config,
 )
 transaction = VersionedTransaction(message, signers=[sender])
+transaction.sign()
+wire_bytes = transaction.serialize()
 ```
 </Code>
 
-`priority_fee` is the total priority fee in lamports for the v1 transaction,
-not a per-compute-unit micro-lamport price. The compute-unit and loaded-account
-data limits must both be explicit and positive.
-
 <Callout type="warning">
-  Public Solana clusters did not support transaction v1 when Solathon 2.0 was
-  prepared. Do not submit v1 transactions until the target cluster advertises
-  support. Compute Budget Program instructions are ignored by the v1 runtime,
-  so Solathon rejects them and requires inline `TransactionConfig` values.
+  Do not submit v1 transactions until your target cluster activates SIMD-0385.
+  Compute Budget Program instructions are no-ops in v1, so Solathon rejects them
+  and requires inline `TransactionConfig` fields instead.
 </Callout>
 
-## External signatures and decoding
+## External Signatures & Deserialization
 
 <Code>
 ```python
 message_bytes = message.serialize()
-transaction = VersionedTransaction.populate(message, signatures)
+cosigner_sig = cosigner.sign_message(message_bytes)
 
+transaction.add_signature(cosigner.public_key, cosigner_sig)
 wire_bytes = transaction.serialize()
+
+# Fast pure-Python wire parser (~13 µs per v0 transaction)
 decoded = VersionedTransaction.from_buffer(wire_bytes)
-native = decoded.to_solders()
+assert decoded.verify_signatures()
 ```
 </Code>
-
-`serialize(require_all_signatures=False)` permits missing signatures but still
-verifies every signature that is present.

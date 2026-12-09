@@ -7,12 +7,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from base58 import b58decode
-from solders.transaction import Transaction as SoldersTransaction
 
 from ..client import Client
 from ..core.instructions import AccountMeta, Instruction
-from ..core.message import Message, decode_length
+from ..core.message import decode_length_at
 from ..core.types import Commitment
 from ..core.types.block import BlockHash
 from ..publickey import PublicKey
@@ -143,16 +141,14 @@ def _deserialize_transaction(
                 "Transaction request returned a malformed versioned transaction"
             ) from error
 
-    values = list(wire_transaction)
     try:
-        signature_count = decode_length(values)
+        signature_count, consumed = decode_length_at(wire_transaction, 0)
     except (IndexError, ValueError) as error:
         raise ValueError(
             "Transaction request returned a malformed signature count"
         ) from error
     if signature_count > 64:
         raise ValueError("Transaction request returned too many signatures")
-    consumed = len(wire_transaction) - len(values)
     message_index = consumed + signature_count * 64
     if message_index >= len(wire_transaction):
         raise ValueError("Transaction request returned an incomplete transaction")
@@ -182,11 +178,7 @@ def _legacy_transaction_from_buffer(wire_transaction: bytes) -> Transaction:
     try:
         return Transaction.from_buffer(wire_transaction)
     except Exception:
-        native = SoldersTransaction.from_bytes(wire_transaction)
-        return Transaction.populate(
-            Message.from_solders(native.message),
-            [bytes(signature) for signature in native.signatures],
-        )
+        return Transaction._from_buffer(wire_transaction, sanitize=False)
 
 
 def _signer_state(
@@ -263,7 +255,9 @@ def _replace_zero_fee_payer(
                     for index in compiled.accounts
                 ],
                 program_id=message.account_keys[compiled.program_id_index],
-                data=b58decode(compiled.data),
+                data=compiled.data
+                if type(compiled.data) is bytes
+                else bytes(compiled.data),
             )
         )
 

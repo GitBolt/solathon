@@ -56,7 +56,7 @@ jobs:
           /tmp/solathon-wheel-test/bin/python -m pip install dist/*.whl
           /tmp/solathon-wheel-test/bin/python -m pip check
           cd /tmp
-          /tmp/solathon-wheel-test/bin/python -c "import importlib.util, sys; import solathon; assert solathon.__version__ == '2.0.0'; assert 'qrcode' not in sys.modules; assert importlib.util.find_spec('qrcode') is None"
+          /tmp/solathon-wheel-test/bin/python -c "import importlib.util, sys; import solathon; assert solathon.__version__ == '3.0.0'; assert 'qrcode' not in sys.modules; assert importlib.util.find_spec('qrcode') is None; assert importlib.util.find_spec('solders') is None"
 
   docs:
     runs-on: ubuntu-latest

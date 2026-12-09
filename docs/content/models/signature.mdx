@@ -1,0 +1,33 @@
+---
+title: Signature
+description: Immutable, pure-Python 64-byte Ed25519 Signature primitive with lazy Base58 caching and fast verification.
+---
+
+import { Code } from '../../components/Code'
+
+# Signature
+
+`Signature` is an immutable, `__slots__`-backed 64-byte Ed25519 signature primitive introduced in Solathon 3.
+
+## Usage
+
+<Code>
+```python
+from solathon import Keypair, Signature
+
+kp = Keypair()
+message = b"solathon-3"
+
+sig: Signature = kp.sign_message(message)
+print(str(sig))                          # cached Base58 string
+assert sig.verify(kp.public_key, message)
+
+# Round-trip from Base58 or bytes
+parsed = Signature.from_string(str(sig))
+assert parsed == Signature.from_bytes(bytes(sig))
+
+# All-zero placeholder signature
+zero = Signature.default()
+assert len(bytes(zero)) == 64
+```
+</Code>

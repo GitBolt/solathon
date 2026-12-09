@@ -1,6 +1,6 @@
 ---
 title: Keypair
-description: Generate, import, export, and sign with Ed25519 Solana keypairs.
+description: Generate, import, export, and sign with pure-Python Ed25519 Solana keypairs.
 ---
 
 import { Callout } from 'nextra/components'
@@ -8,59 +8,49 @@ import { Code } from '../../components/Code'
 
 # Keypair
 
-`Keypair` owns an Ed25519 signing key and its corresponding `PublicKey`.
+`Keypair` owns an Ed25519 signing key and its corresponding immutable `PublicKey`.
 
 <Code>
 ```python
 from solathon import Keypair
 
 keypair = Keypair()
-signature = keypair.sign(b"message").signature
+signed = keypair.sign(b"message")        # PyNaCl SignedMessage
+sig = keypair.sign_message(b"message")   # typed Signature primitive
+assert sig.verify(keypair.public_key, b"message")
 ```
 </Code>
 
-The constructor generates a new keypair when called without an argument. It
-also accepts a 32-byte seed, a PyNaCl `SigningKey` or `PrivateKey`, or a
-`solders.keypair.Keypair`.
+The constructor generates a new keypair when called without an argument. It also accepts a 32-byte seed or a PyNaCl `SigningKey`/`PrivateKey`.
 
-## Import existing key material
+## Import & Export Key Material
 
-`from_private_key` accepts a base58 string or a 32-byte seed / canonical
-64-byte Solana keypair, supplied as bytes, a bytearray, or a list of integers.
+`from_private_key` accepts a Base58 string or a 32-byte seed / canonical 64-byte Solana keypair supplied as `bytes`, `bytearray`, or `list[int]`:
 
 <Code>
 ```python
 import os
-
 from solathon import Keypair
 
-from_base58 = Keypair.from_private_key(os.environ["SOLANA_PRIVATE_KEY"])
+from_base58 = Keypair.from_base58_string(os.environ["SOLANA_PRIVATE_KEY"])
 from_solana_cli = Keypair.from_file("~/.config/solana/id.json")
 deterministic = Keypair.from_seed(bytes(range(32)))
+
+# Explicit secret export boundaries
+raw_64 = bytes(keypair)
+b58_secret = keypair.to_base58_string()
+cli_json = keypair.to_json()
 ```
 </Code>
 
 <Callout type="warning">
-  Treat `private_key`, `bytes(keypair)`, and Solana CLI keypair files as
-  secrets. Never log or commit them.
+  Treat `private_key`, `bytes(keypair)`, `to_base58_string()`, `to_json()`, and
+  Solana CLI keypair files as secrets. Never log or commit them.
 </Callout>
-
-## Interoperate with solders
-
-<Code>
-```python
-native_keypair = keypair.to_solders()
-same_keypair = Keypair.from_solders(native_keypair)
-```
-</Code>
 
 ## Attributes
 
-- `public_key` is the immutable 32-byte `PublicKey`.
-- `private_key` is an immutable 64-byte `PrivateKey` containing the seed and
-  matching public key.
-- `key_pair` is the underlying PyNaCl `SigningKey`.
-
-`str(private_key)` and `repr(private_key)` are redacted. Use
-`bytes(keypair)`, `bytes(private_key)`, or `private_key.base58_encode()` only at
-an explicit secret export boundary.
+- `public_key` — immutable 32-byte `PublicKey`.
+- `private_key` — immutable 64-byte `PrivateKey` (`str` and `repr` are redacted as `<redacted>`).
+- `key_pair` — underlying PyNaCl `SigningKey`.
+- `secret()` — returns the 32-byte Ed25519 seed.

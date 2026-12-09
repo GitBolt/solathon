@@ -2,7 +2,42 @@
 
 All notable changes to Solathon are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
-## [2.0.0] - Unreleased
+## [3.0.0] - 2026-12-09
+
+Solathon 3.0 is a ground-up pure-Python performance and feature overhaul that removes the `solders` Rust dependency and `base58` dependency while adding WebSocket PubSub, full SPL Token & Token-2022 Extensions, Address Lookup Table Program, Native Stake Program, and Borsh/Anchor support.
+
+### Added
+
+- **100% Pure-Python Core Engine**:
+  - Ultra-fast Base58 codec (`solathon.core.base58`) using base-58² lookup tables (>2× faster than `base58`).
+  - Pure-Python Ed25519 binary Jacobi symbol curve validator (`solathon.core.ed25519`) matching `curve25519-dalek` identically (~35 µs/call) + SHA-256 state-cloning PDA derivation.
+  - Pure-Python `PublicKey`, `Signature`, `Keypair`, `Message`, `MessageV0`, `MessageV1` (SIMD-0385), `TransactionConfig`, `AddressLookupTableAccount`, `AddressLookupTableState`, `Transaction`, and `VersionedTransaction`.
+  - `__slots__` added across all core models and JSON-RPC response classes.
+- **Multiplexed WebSocket PubSub Client (`AsyncWebSocketClient`, `Subscription`)**:
+  - Single-connection multiplexed support for `accountSubscribe`, `blockSubscribe`, `logsSubscribe`, `programSubscribe`, `rootSubscribe`, `signatureSubscribe`, `slotSubscribe`, `slotsUpdatesSubscribe`, `voteSubscribe`, and instant `confirm_signature()`.
+- **Native Programs (`solathon.programs`)**:
+  - Complete Address Lookup Table (ALT) Program (`derive_lookup_table_address`, `create_lookup_table`, `extend_lookup_table`, `freeze_lookup_table`, `deactivate_lookup_table`, `close_lookup_table`).
+  - Complete Native Stake Program (`create_stake_account`, `initialize_stake`, `authorize_stake`, `delegate_stake`, `split_stake`, `withdraw_stake`, `deactivate_stake`, `merge_stake`).
+  - Durable Nonce helpers (`create_nonce_account`, `NonceAccount.from_account_data`).
+- **Complete SPL Token & Token-2022 Extensions (`solathon.token`)**:
+  - Full core SPL Token builders (`initialize_mint`, `initialize_mint2`, `initialize_account*`, `initialize_multisig`, `transfer`, `approve*`, `revoke`, `set_authority`, `mint_to*`, `burn*`, `close_account`, `freeze_account`, `thaw_account`, `sync_native`, `recover_nested_associated_token_account`).
+  - Token-2022 space calculators (`get_mint_len`, `get_account_len`) and extension builders & decoders for `TransferFeeConfig`, `MetadataPointer`, native `TokenMetadata`, `MintCloseAuthority`, `DefaultAccountState`, `ImmutableOwner`, `MemoTransfer`, `NonTransferable`, `PermanentDelegate`, `InterestBearing`, `CpiGuard`, `TransferHook`, and `Pausable`.
+- **Borsh & Anchor (`solathon.borsh`)**:
+  - Pure-Python `BorshWriter`, `BorshReader`, `anchor_instruction_discriminator`, `anchor_account_discriminator`, `anchor_event_discriminator`, and `spl_discriminator`.
+- **High-Level RPC & Transport Upgrades**:
+  - Tuned `httpx` connection pooling, compact JSON encoding, optional HTTP/2 (`solathon[http2]`), configurable `max_retries` + exponential backoff with `Retry-After` handling, `AccountInfo.decoded_data`.
+  - New symmetric helpers on `Client` and `AsyncClient`: `is_connected()`, `get_multiple_accounts_batched()`, `get_address_lookup_table()`, `get_nonce_account()`, `get_token_mint()`, `get_token_account()`, `estimate_compute_units()`, and `estimate_priority_fee()`.
+- **Real On-Chain Integration Tests & Benchmarks**:
+  - Live `solana-test-validator` suite (`tests/test_live_validator.py`), live Devnet + Solana CLI cross-verification suite (`tests/test_live_devnet.py`), and reproducible benchmarks (`example/benchmark.py`).
+
+### Changed
+
+- Removed `solders` and `base58` dependencies completely (zero Rust bindings).
+- `CompiledInstruction.data` stores raw wire `bytes` directly instead of redundant Base58 encoding/decoding.
+- Legacy transaction build + sign + serialize is **7.2× faster** than Solathon 2.0 (~277 µs vs 2,001 µs).
+- Overhauled Nextra documentation site with modern Solana-inspired styling, full SEO (sitemap, robots.txt, JSON-LD, canonical OpenGraph/Twitter tags), and new guides for WebSockets, Programs, Token-2022, Borsh, and Performance.
+
+## [2.0.0] - 2026-09-04
 
 This is a substantial modernization release. See [MIGRATION.md](MIGRATION.md) for application-level upgrade guidance.
 

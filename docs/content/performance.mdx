@@ -1,0 +1,43 @@
+---
+title: Performance & Benchmarks
+description: How Solathon 3 achieves 7x faster transaction serialization, 4.5M+ pubkey ops/sec, and 75,000+ tx/sec deserialization in 100% pure Python without Rust bindings.
+---
+
+import { Code } from '../components/Code'
+
+# Performance & Pure-Python Architecture
+
+Solathon 3 was re-engineered from first principles to deliver peak throughput in **100% pure Python** — eliminating both legacy `solana-py` bottlenecks and heavy Rust/PyO3 FFI wrappers.
+
+## Measured Benchmarks
+
+Run on Apple Silicon with Python 3.13 (`python example/benchmark.py`):
+
+| Operation | Latency (µs/op) | Throughput | Notes |
+| --- | ---: | ---: | --- |
+| `PublicKey(bytes)` | **0.22 µs** | 4,534,839 ops/s | 2.3× faster than Solathon v2 (`solders` wrapper) |
+| `str(PublicKey)` [cached] | **0.11 µs** | 9,089,773 ops/s | Lazy slot-cached Base58 string |
+| `bytes(PublicKey)` | **0.13 µs** | 7,679,337 ops/s | Zero-copy raw 32-byte slot read |
+| Base58 encode (32 bytes) | **3.38 µs** | 295,663 ops/s | 2.4× faster than `base58` package (base-58² lookup table) |
+| Base58 decode (32 bytes) | **4.46 µs** | 224,012 ops/s | 2.1× faster than `base58` package |
+| Pure-Python PDA (`find_program_address`) | **38.85 µs** | 25,740 ops/s | Binary Jacobi symbol Ed25519 check + SHA-256 state cloning |
+| Legacy TX build + sign + serialize | **277.45 µs** | 3,604 ops/s | **7.2× faster** than Solathon v2 (2,001 µs) |
+| Legacy TX `from_buffer` | **14.35 µs** | 69,681 ops/s | Cursor-based `shortvec` + zero-copy slicing |
+| v0 ALT TX `from_buffer` | **13.21 µs** | 75,694 ops/s | Direct binary wire decoding |
+| Borsh write + read roundtrip | **2.27 µs** | 440,203 ops/s | Precompiled `struct.Struct` codecs |
+
+## Key Engineering Optimizations
+
+1. **Zero FFI / Double-Conversion Overhead**: Solathon v2 converted Python objects into `solders` Rust structs and back on every compile, sign, and serialize call. Solathon 3 operates directly on compact `__slots__` objects and raw `bytes`.
+2. **No Base58 Round-Trips on Compiled Instructions**: Legacy `solana-py` encoded instruction bytes to Base58 inside `CompiledInstruction` only to decode them right back during serialization. Solathon 3 keeps raw wire bytes end-to-end.
+3. **Binary Jacobi Symbol for Ed25519 Curve Checks**: Checking whether a SHA-256 digest lies on Ed25519 via the binary Jacobi symbol takes **~35 µs** in pure Python — over 5× faster than modular exponentiation — and matches `curve25519-dalek` 100% identically.
+4. **O(1) Cursor-Based Shortvec Codec**: Replaces legacy O(n²) `list.pop(0)` decoding with offset-indexed `shortvec` decoding and precomputed 1-byte tables for lengths `0..127`.
+5. **Tuned HTTP/2 Connection Pooling & Compact JSON**: Pooled `httpx` connections with `separators=(",", ":")`, optional HTTP/2 multiplexing, ordered JSON-RPC batching, and multiplexed WebSocket PubSub over a single socket.
+
+## Run Benchmarks Yourself
+
+<Code>
+```bash
+python example/benchmark.py
+```
+</Code>

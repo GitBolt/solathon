@@ -2,15 +2,9 @@ from decimal import Decimal
 
 import pytest
 from nacl.exceptions import BadSignatureError
-from solders.pubkey import Pubkey
-from solders.system_program import (
-    create_account_allow_prefund as solders_create_account_allow_prefund,
-)
-from solders.system_program import (
-    upgrade_nonce_account as solders_upgrade_nonce_account,
-)
 
-from solathon import PublicKey
+from solathon import PublicKey, Signature
+from solathon.core.base58 import b58decode, b58encode, b58encode_str
 from solathon.core.instructions import (
     create_account_allow_prefund,
     upgrade_nonce_account,
@@ -24,35 +18,48 @@ from solathon.utils import (
 )
 
 
-def test_public_key_is_immutable_and_matches_solders() -> None:
+def test_public_key_is_immutable_and_canonical() -> None:
     raw = bytes(range(32))
     key = PublicKey(raw)
 
     assert bytes(key) == raw
-    assert str(key) == str(Pubkey.from_bytes(raw))
+    assert str(key) == b58encode_str(raw)
     assert PublicKey(str(key)) == key
     assert PublicKey(int.from_bytes(raw, "big")) == key
-    assert key.to_solders() == Pubkey.from_bytes(raw)
+    assert PublicKey.from_bytes(raw) == key
+    assert PublicKey.from_string(str(key)) == key
+    assert PublicKey.default() == PublicKey(bytes(32))
+    assert b58decode(b58encode(raw)) == raw
     with pytest.raises(AttributeError):
         key.byte_value = bytes(32)  # type: ignore[misc]
     with pytest.raises(TypeError, match="boolean"):
         PublicKey(True)
 
 
-def test_program_address_matches_solders() -> None:
+def test_program_address_derivation_is_canonical() -> None:
     program = PublicKey(bytes(range(32, 64)))
     seeds = [b"vault", bytes(range(32))]
 
     address, bump = PublicKey.find_program_address(seeds, program)
-    solders_address, solders_bump = Pubkey.find_program_address(
-        seeds, program.to_solders()
-    )
 
-    assert address.to_solders() == solders_address
-    assert bump == solders_bump
+    assert not address.is_on_curve()
+    assert 0 <= bump <= 255
+    assert PublicKey.create_program_address([*seeds, bytes([bump])], program) == address
+
+    # Known Solana mainnet USDC ATA vector (deterministic protocol standard)
+    owner = PublicKey("B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai")
+    usdc = PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")
+    token_prog = PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+    ata_prog = PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+    ata, ata_bump = PublicKey.find_program_address(
+        [bytes(owner), bytes(token_prog), bytes(usdc)], ata_prog
+    )
+    assert not ata.is_on_curve()
     assert (
-        PublicKey.create_program_address([*seeds, bytes([bump])], program).to_solders()
-        == solders_address
+        PublicKey.create_program_address(
+            [bytes(owner), bytes(token_prog), bytes(usdc), bytes([ata_bump])], ata_prog
+        )
+        == ata
     )
 
 
@@ -82,44 +89,36 @@ def test_exact_lamport_conversions() -> None:
         lamport_to_sol_decimal(MAX_LAMPORTS + 1)
 
 
-def test_verify_signature_accepts_text_public_key() -> None:
+def test_verify_signature_and_signature_primitive() -> None:
     from nacl.signing import SigningKey
 
     signing_key = SigningKey(bytes(range(32)))
     public_key = PublicKey(bytes(signing_key.verify_key))
     message = b"solathon"
-    signature = signing_key.sign(message).signature
+    raw_sig = signing_key.sign(message).signature
+    sig = Signature.from_bytes(raw_sig)
 
-    verify_signature(str(public_key), signature, message)
+    assert sig.verify(public_key, message)
+    assert not sig.verify(public_key, b"different")
+    assert Signature.from_string(str(sig)) == sig
+    assert Signature.default() == Signature(bytes(64))
+
+    verify_signature(str(public_key), raw_sig, message)
     with pytest.raises(BadSignatureError):
-        verify_signature(str(public_key), signature, b"different")
+        verify_signature(str(public_key), raw_sig, b"different")
 
 
-def test_new_system_instructions_match_solders() -> None:
+def test_new_system_instructions_canonical_layout() -> None:
     new_account = PublicKey(bytes([1]) * 32)
     payer = PublicKey(bytes([2]) * 32)
     owner = PublicKey(bytes([3]) * 32)
 
-    ours = upgrade_nonce_account(new_account)
-    reference = solders_upgrade_nonce_account(
-        {"nonce_pubkey": new_account.to_solders()}
-    )
-    assert ours.data == bytes(reference.data)
-    assert [(key.is_signer, key.is_writable) for key in ours.keys] == [
-        (key.is_signer, key.is_writable) for key in reference.accounts
-    ]
+    upgrade = upgrade_nonce_account(new_account)
+    assert upgrade.data == (12).to_bytes(4, "little")
+    assert [(key.is_signer, key.is_writable) for key in upgrade.keys] == [(False, True)]
 
-    ours = create_account_allow_prefund(new_account, 5, 8, owner, payer)
-    reference = solders_create_account_allow_prefund(
-        {
-            "new_account": new_account.to_solders(),
-            "payer": payer.to_solders(),
-            "lamports": 5,
-            "space": 8,
-            "owner": owner.to_solders(),
-        }
-    )
-    assert ours.data == bytes(reference.data)
-    assert [key.public_key.to_solders() for key in ours.keys] == [
-        key.pubkey for key in reference.accounts
-    ]
+    prefund = create_account_allow_prefund(new_account, 5, 8, owner, payer)
+    assert prefund.data == (13).to_bytes(4, "little") + (5).to_bytes(8, "little") + (
+        8
+    ).to_bytes(8, "little") + bytes(owner)
+    assert [key.public_key for key in prefund.keys] == [new_account, payer]

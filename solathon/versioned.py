@@ -1,171 +1,162 @@
-"""Modern Solana versioned messages and transactions.
+"""Pure-Python high-performance Solana versioned messages and transactions.
 
-The public objects in this module use Solathon's ``PublicKey`` and message
-types at their boundary while delegating compilation, validation, signing,
-and wire encoding to ``solders``.
+Implements v0 (Address Lookup Tables) and experimental SIMD-0385 v1 (inline
+TransactionConfig, 4096-byte limit) compilation, sanitization, signing,
+verification, and binary wire serialization/deserialization in 100% pure Python
+with zero ``solders`` or Rust bindings.
 """
 
 from __future__ import annotations
 
+import struct
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
-from base58 import b58decode, b58encode
-from solders.address_lookup_table_account import (
-    LOOKUP_TABLE_MAX_ADDRESSES,
-    LOOKUP_TABLE_META_SIZE,
-)
-from solders.address_lookup_table_account import (
-    AddressLookupTable as SoldersAddressLookupTable,
-)
-from solders.address_lookup_table_account import (
-    AddressLookupTableAccount as SoldersAddressLookupTableAccount,
-)
-from solders.hash import Hash
-from solders.instruction import (
-    AccountMeta as SoldersAccountMeta,
-)
-from solders.instruction import (
-    CompiledInstruction as SoldersCompiledInstruction,
-)
-from solders.instruction import (
-    Instruction as SoldersInstruction,
-)
-from solders.keypair import Keypair as SoldersKeypair
-from solders.message import (
-    MessageAddressTableLookup as SoldersMessageAddressTableLookup,
-)
-from solders.message import (
-    MessageHeader as SoldersMessageHeader,
-)
-from solders.message import (
-    MessageV0 as SoldersMessageV0,
-)
-from solders.message import (
-    MessageV1 as SoldersMessageV1,
-)
-from solders.message import (
-    TransactionConfig as SoldersTransactionConfig,
-)
-from solders.message import (
-    from_bytes_versioned,
-    to_bytes_versioned,
-)
-from solders.message.v1 import (
-    DEFAULT_HEAP_SIZE,
-    MAX_HEAP_SIZE,
-    MAX_TRANSACTION_SIZE,
-    MIN_HEAP_SIZE,
-)
-from solders.message.v1 import (
-    MAX_ADDRESSES as V1_MAX_ADDRESSES,
-)
-from solders.message.v1 import (
-    MAX_INSTRUCTIONS as V1_MAX_INSTRUCTIONS,
-)
-from solders.message.v1 import (
-    MAX_SIGNATURES as V1_MAX_SIGNATURES,
-)
-from solders.pubkey import Pubkey
-from solders.signature import Signature
-from solders.transaction import VersionedTransaction as SoldersVersionedTransaction
+from nacl.exceptions import BadSignatureError
+from nacl.signing import VerifyKey
 
+from .core.base58 import b58decode, b58encode_str
 from .core.instructions import Instruction
-from .core.message import CompiledInstruction, Message, MessageHeader, encode_length
-from .keypair import Keypair
-from .publickey import PublicKey
-from .transaction import DEFAULT_SIGNATURE, PACKET_DATA_SIZE
-
-_COMPUTE_BUDGET_PROGRAM_ID = Pubkey.from_string(
-    "ComputeBudget111111111111111111111111111111"
+from .core.message import (
+    PUBLIC_KEY_LENGTH,
+    CompiledInstruction,
+    Message,
+    MessageHeader,
+    _append_shortvec,
+    decode_length_at,
+    encode_length,
 )
+from .keypair import Keypair
+from .publickey import PublicKey, PublicKeyLike
+from .signature import Signature
+from .transaction import DEFAULT_SIGNATURE, PACKET_DATA_SIZE, SIGNATURE_LENGTH
+
+LOOKUP_TABLE_META_SIZE = 56
+LOOKUP_TABLE_MAX_ADDRESSES = 256
+_U64_MAX = 0xFFFFFFFFFFFFFFFF
+_U32_MAX = 0xFFFFFFFF
+
+# SIMD-0385 v1 protocol constants (Agave 4.2)
+V1_MAX_TRANSACTION_SIZE = 4096
+V1_MAX_ADDRESSES = 64
+V1_MAX_INSTRUCTIONS = 64
+V1_MAX_SIGNATURES = 12
+V1_MIN_HEAP_SIZE = 32_768
+V1_MAX_HEAP_SIZE = 262_144
+V1_DEFAULT_HEAP_SIZE = 32_768
+
+# Config mask bit flags (SIMD-0385)
+_V1_MASK_PRIORITY_FEE = 0b00011  # bits 0 and 1 (u64 = two 4-byte chunks)
+_V1_MASK_COMPUTE_UNIT_LIMIT = 0b00100  # bit 2 (u32)
+_V1_MASK_LOADED_ACCOUNTS_DATA_SIZE = 0b01000  # bit 3 (u32)
+_V1_MASK_HEAP_SIZE = 0b10000  # bit 4 (u32)
+_V1_MASK_KNOWN_BITS = 0b11111
+
+_COMPUTE_BUDGET_PROGRAM_ID = PublicKey("ComputeBudget111111111111111111111111111111")
+
+_PACK_U32 = struct.Struct("<I").pack
+_PACK_U64 = struct.Struct("<Q").pack
+_UNPACK_U32 = struct.Struct("<I").unpack_from
+_UNPACK_U64 = struct.Struct("<Q").unpack_from
+_PACK_V1_IX_HEADER = struct.Struct("<BBH").pack
+_UNPACK_V1_IX_HEADER = struct.Struct("<BBH").unpack_from
+_UNPACK_ALT_META = struct.Struct("<IQQBB").unpack_from
 
 
-def _public_key(value: PublicKey | Pubkey | str | bytes) -> PublicKey:
+def _public_key(value: PublicKeyLike) -> PublicKey:
     return value if isinstance(value, PublicKey) else PublicKey(value)
 
 
-def _message_header(value: MessageHeader | SoldersMessageHeader) -> MessageHeader:
-    return MessageHeader(
-        value.num_required_signatures,
-        value.num_readonly_signed_accounts,
-        value.num_readonly_unsigned_accounts,
-    )
-
-
-def _solders_header(
-    value: MessageHeader | SoldersMessageHeader,
-) -> SoldersMessageHeader:
-    if isinstance(value, SoldersMessageHeader):
-        return value
-    return SoldersMessageHeader(
-        value.num_required_signatures,
-        value.num_readonly_signed_accounts,
-        value.num_readonly_unsigned_accounts,
-    )
-
-
-def _compiled_instruction(
-    value: CompiledInstruction | SoldersCompiledInstruction,
-) -> CompiledInstruction:
-    if isinstance(value, SoldersCompiledInstruction):
-        return CompiledInstruction(
-            accounts=bytes(value.accounts),
-            program_id_index=value.program_id_index,
-            data=b58encode(bytes(value.data)),
-        )
+def _compiled_instruction(value: CompiledInstruction) -> CompiledInstruction:
     return CompiledInstruction(
-        accounts=bytes(value.accounts),
+        accounts=value.accounts
+        if type(value.accounts) is bytes
+        else bytes(value.accounts),
         program_id_index=value.program_id_index,
-        data=bytes(value.data),
+        data=value.data if type(value.data) is bytes else bytes(value.data),
     )
 
 
-def _solders_compiled_instruction(
-    value: CompiledInstruction | SoldersCompiledInstruction,
-) -> SoldersCompiledInstruction:
-    if isinstance(value, SoldersCompiledInstruction):
-        return value
-    return SoldersCompiledInstruction(
-        value.program_id_index,
-        b58decode(value.data),
-        bytes(value.accounts),
-    )
+def _is_compute_budget_instruction(value: Instruction) -> bool:
+    return _public_key(value.program_id) == _COMPUTE_BUDGET_PROGRAM_ID
 
 
-def _solders_instruction(value: Instruction | SoldersInstruction) -> SoldersInstruction:
-    if isinstance(value, SoldersInstruction):
-        return value
-    if not isinstance(value, Instruction):
-        raise TypeError("Instructions must be Solathon or solders Instruction objects")
-    return SoldersInstruction(
-        _public_key(value.program_id).to_solders(),
-        bytes(value.data),
-        [
-            SoldersAccountMeta(
-                _public_key(meta.public_key).to_solders(),
-                meta.is_signer,
-                meta.is_writable,
+@dataclass(frozen=True, slots=True)
+class AddressLookupTableState:
+    """Full decoded on-chain Address Lookup Table metadata and addresses."""
+
+    deactivation_slot: int
+    last_extended_slot: int
+    last_extended_slot_start_index: int
+    authority: PublicKey | None
+    addresses: tuple[PublicKey, ...]
+
+    @property
+    def is_active(self) -> bool:
+        """Return True if the lookup table has not been deactivated."""
+        return self.deactivation_slot == _U64_MAX
+
+    @classmethod
+    def deserialize(
+        cls, data: bytes | bytearray | memoryview
+    ) -> AddressLookupTableState:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("Address lookup table account data must be bytes-like")
+        raw = bytes(data) if type(data) is not bytes else data
+        if len(raw) < LOOKUP_TABLE_META_SIZE:
+            raise ValueError(
+                "Address lookup table account data is shorter than its "
+                f"{LOOKUP_TABLE_META_SIZE}-byte metadata region"
             )
-            for meta in value.keys
-        ],
-    )
+        addresses_size = len(raw) - LOOKUP_TABLE_META_SIZE
+        if addresses_size % PUBLIC_KEY_LENGTH:
+            raise ValueError(
+                "Address lookup table account data has a partial 32-byte address"
+            )
+        address_count = addresses_size // PUBLIC_KEY_LENGTH
+        if address_count > LOOKUP_TABLE_MAX_ADDRESSES:
+            raise ValueError(
+                "Address lookup table account data contains more than "
+                f"{LOOKUP_TABLE_MAX_ADDRESSES} addresses"
+            )
+
+        (
+            type_index,
+            deactivation_slot,
+            last_extended_slot,
+            last_extended_slot_start_index,
+            authority_flag,
+        ) = _UNPACK_ALT_META(raw, 0)
+
+        if type_index != 1:
+            raise ValueError(
+                f"Invalid address lookup table account data: "
+                f"expected LookupTable state discriminant 1, got {type_index}"
+            )
+        if authority_flag == 0:
+            authority = None
+        elif authority_flag == 1:
+            authority = PublicKey._from_trusted_bytes(raw[22:54])
+        else:
+            raise ValueError(
+                f"Invalid address lookup table account data: "
+                f"invalid authority option tag {authority_flag}"
+            )
+
+        addresses = tuple(
+            PublicKey._from_trusted_bytes(raw[pos : pos + PUBLIC_KEY_LENGTH])
+            for pos in range(LOOKUP_TABLE_META_SIZE, len(raw), PUBLIC_KEY_LENGTH)
+        )
+        return cls(
+            deactivation_slot=deactivation_slot,
+            last_extended_slot=last_extended_slot,
+            last_extended_slot_start_index=last_extended_slot_start_index,
+            authority=authority,
+            addresses=addresses,
+        )
 
 
-def _is_compute_budget_instruction(
-    value: Instruction | SoldersInstruction,
-) -> bool:
-    if isinstance(value, SoldersInstruction):
-        return value.program_id == _COMPUTE_BUDGET_PROGRAM_ID
-    return _public_key(value.program_id).to_solders() == _COMPUTE_BUDGET_PROGRAM_ID
-
-
-def _raise_solders_error(context: str, error: Exception) -> ValueError:
-    detail = str(error).strip()
-    return ValueError(f"{context}: {detail}" if detail else context)
-
-
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AddressLookupTableAccount:
     """An address lookup table ready for v0 message compilation."""
 
@@ -185,81 +176,27 @@ class AddressLookupTableAccount:
         object.__setattr__(self, "key", key)
         object.__setattr__(self, "addresses", addresses)
 
-    def to_solders(self) -> SoldersAddressLookupTableAccount:
-        return SoldersAddressLookupTableAccount(
-            self.key.to_solders(),
-            [address.to_solders() for address in self.addresses],
-        )
-
-    @classmethod
-    def from_solders(
-        cls, value: SoldersAddressLookupTableAccount
-    ) -> AddressLookupTableAccount:
-        if not isinstance(value, SoldersAddressLookupTableAccount):
-            raise TypeError("value must be a solders AddressLookupTableAccount")
-        return cls(
-            PublicKey.from_solders(value.key),
-            [PublicKey.from_solders(address) for address in value.addresses],
-        )
-
     @classmethod
     def from_account_data(
         cls,
-        key: PublicKey | Pubkey | str | bytes,
+        key: PublicKeyLike,
         data: bytes | bytearray | memoryview,
     ) -> AddressLookupTableAccount:
-        """Decode the data returned by ``getAccountInfo`` for a lookup table.
-
-        Lookup-table program accounts contain a 56-byte state/metadata region
-        followed by zero or more raw 32-byte public keys. ``solders`` validates
-        the program-state discriminator and metadata; the checks here provide
-        clearer errors for truncated or misaligned RPC data.
-        """
-
-        if not isinstance(data, (bytes, bytearray, memoryview)):
-            raise TypeError("Address lookup table account data must be bytes-like")
-        raw = bytes(data)
-        if len(raw) < LOOKUP_TABLE_META_SIZE:
-            raise ValueError(
-                "Address lookup table account data is shorter than its "
-                f"{LOOKUP_TABLE_META_SIZE}-byte metadata region"
-            )
-        addresses_size = len(raw) - LOOKUP_TABLE_META_SIZE
-        if addresses_size % PublicKey.LENGTH:
-            raise ValueError(
-                "Address lookup table account data has a partial 32-byte address"
-            )
-        address_count = addresses_size // PublicKey.LENGTH
-        if address_count > LOOKUP_TABLE_MAX_ADDRESSES:
-            raise ValueError(
-                "Address lookup table account data contains more than "
-                f"{LOOKUP_TABLE_MAX_ADDRESSES} addresses"
-            )
-        try:
-            table = SoldersAddressLookupTable.deserialize(raw)
-        except Exception as error:
-            raise _raise_solders_error(
-                "Invalid address lookup table account data", error
-            ) from error
-        if len(table.addresses) != address_count:
-            raise ValueError("Address lookup table account data has an invalid layout")
-        return cls(
-            _public_key(key),
-            [PublicKey.from_solders(address) for address in table.addresses],
-        )
+        """Decode the data returned by ``getAccountInfo`` for a lookup table."""
+        state = AddressLookupTableState.deserialize(data)
+        return cls(_public_key(key), state.addresses)
 
     @classmethod
     def deserialize(
         cls,
-        key: PublicKey | Pubkey | str | bytes,
+        key: PublicKeyLike,
         data: bytes | bytearray | memoryview,
     ) -> AddressLookupTableAccount:
         """Alias for :meth:`from_account_data`."""
-
         return cls.from_account_data(key, data)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MessageAddressTableLookup:
     account_key: PublicKey
     writable_indexes: bytes
@@ -277,7 +214,7 @@ class MessageAddressTableLookup:
     def serialize(self) -> bytes:
         return b"".join(
             [
-                bytes(self.account_key),
+                self.account_key._bytes,
                 encode_length(len(self.writable_indexes)),
                 self.writable_indexes,
                 encode_length(len(self.readonly_indexes)),
@@ -285,33 +222,133 @@ class MessageAddressTableLookup:
             ]
         )
 
-    def to_solders(self) -> SoldersMessageAddressTableLookup:
-        return SoldersMessageAddressTableLookup(
-            self.account_key.to_solders(),
-            self.writable_indexes,
-            self.readonly_indexes,
-        )
+
+@dataclass(frozen=True, slots=True)
+class TransactionConfig:
+    """Inline execution configuration for an experimental SIMD-0385 v1 message.
+
+    ``priority_fee`` is the transaction's total priority fee in lamports (not
+    micro-lamports per compute unit). Solathon requires positive
+    ``compute_unit_limit`` and ``loaded_accounts_data_size_limit`` when a v1
+    message is compiled or signed.
+    """
+
+    priority_fee: int | None = None
+    compute_unit_limit: int | None = None
+    loaded_accounts_data_size_limit: int | None = None
+    heap_size: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.priority_fee is not None:
+            if isinstance(self.priority_fee, bool) or not isinstance(
+                self.priority_fee, int
+            ):
+                raise TypeError("priority_fee must be an integer")
+            if not 0 <= self.priority_fee <= _U64_MAX:
+                raise ValueError("priority_fee must fit in u64")
+        if self.compute_unit_limit is not None:
+            if isinstance(self.compute_unit_limit, bool) or not isinstance(
+                self.compute_unit_limit, int
+            ):
+                raise TypeError("compute_unit_limit must be an integer")
+            if not 0 <= self.compute_unit_limit <= _U32_MAX:
+                raise ValueError("compute_unit_limit must fit in u32")
+        if self.loaded_accounts_data_size_limit is not None:
+            if isinstance(self.loaded_accounts_data_size_limit, bool) or not isinstance(
+                self.loaded_accounts_data_size_limit, int
+            ):
+                raise TypeError("loaded_accounts_data_size_limit must be an integer")
+            if not 0 <= self.loaded_accounts_data_size_limit <= _U32_MAX:
+                raise ValueError("loaded_accounts_data_size_limit must fit in u32")
+        if self.heap_size is not None:
+            if isinstance(self.heap_size, bool) or not isinstance(self.heap_size, int):
+                raise TypeError("heap_size must be an integer")
+            if not 0 <= self.heap_size <= _U32_MAX:
+                raise ValueError("heap_size must fit in u32")
+            if (
+                self.heap_size < V1_MIN_HEAP_SIZE
+                or self.heap_size > V1_MAX_HEAP_SIZE
+                or self.heap_size % 1024 != 0
+            ):
+                raise ValueError(
+                    f"heap_size must be a multiple of 1024 between "
+                    f"{V1_MIN_HEAP_SIZE} and {V1_MAX_HEAP_SIZE}"
+                )
+
+    @property
+    def mask(self) -> int:
+        m = 0
+        if self.priority_fee is not None:
+            m |= _V1_MASK_PRIORITY_FEE
+        if self.compute_unit_limit is not None:
+            m |= _V1_MASK_COMPUTE_UNIT_LIMIT
+        if self.loaded_accounts_data_size_limit is not None:
+            m |= _V1_MASK_LOADED_ACCOUNTS_DATA_SIZE
+        if self.heap_size is not None:
+            m |= _V1_MASK_HEAP_SIZE
+        return m
+
+    def serialize_values(self) -> bytes:
+        out = bytearray()
+        if self.priority_fee is not None:
+            out.extend(_PACK_U64(self.priority_fee))
+        if self.compute_unit_limit is not None:
+            out.extend(_PACK_U32(self.compute_unit_limit))
+        if self.loaded_accounts_data_size_limit is not None:
+            out.extend(_PACK_U32(self.loaded_accounts_data_size_limit))
+        if self.heap_size is not None:
+            out.extend(_PACK_U32(self.heap_size))
+        return bytes(out)
 
     @classmethod
-    def from_solders(
-        cls, value: SoldersMessageAddressTableLookup
-    ) -> MessageAddressTableLookup:
-        if not isinstance(value, SoldersMessageAddressTableLookup):
-            raise TypeError("value must be a solders MessageAddressTableLookup")
-        return cls(
-            PublicKey.from_solders(value.account_key),
-            bytes(value.writable_indexes),
-            bytes(value.readonly_indexes),
+    def deserialize_values(
+        cls, mask: int, buf: bytes, offset: int
+    ) -> tuple[TransactionConfig, int]:
+        if mask & ~_V1_MASK_KNOWN_BITS:
+            raise ValueError(f"Unknown v1 TransactionConfigMask bits set: {mask:#x}")
+        pf_bits = mask & _V1_MASK_PRIORITY_FEE
+        if pf_bits not in (0, _V1_MASK_PRIORITY_FEE):
+            raise ValueError(
+                "Invalid v1 TransactionConfigMask: priority_fee requires both bits 0 and 1"
+            )
+        buf_len = len(buf)
+        priority_fee = None
+        compute_unit_limit = None
+        loaded_accounts_data_size_limit = None
+        heap_size = None
+
+        if pf_bits == _V1_MASK_PRIORITY_FEE:
+            if offset + 8 > buf_len:
+                raise ValueError("v1 message ended inside priority_fee config")
+            (priority_fee,) = _UNPACK_U64(buf, offset)
+            offset += 8
+        if mask & _V1_MASK_COMPUTE_UNIT_LIMIT:
+            if offset + 4 > buf_len:
+                raise ValueError("v1 message ended inside compute_unit_limit config")
+            (compute_unit_limit,) = _UNPACK_U32(buf, offset)
+            offset += 4
+        if mask & _V1_MASK_LOADED_ACCOUNTS_DATA_SIZE:
+            if offset + 4 > buf_len:
+                raise ValueError(
+                    "v1 message ended inside loaded_accounts_data_size_limit config"
+                )
+            (loaded_accounts_data_size_limit,) = _UNPACK_U32(buf, offset)
+            offset += 4
+        if mask & _V1_MASK_HEAP_SIZE:
+            if offset + 4 > buf_len:
+                raise ValueError("v1 message ended inside heap_size config")
+            (heap_size,) = _UNPACK_U32(buf, offset)
+            offset += 4
+
+        return (
+            cls(
+                priority_fee=priority_fee,
+                compute_unit_limit=compute_unit_limit,
+                loaded_accounts_data_size_limit=loaded_accounts_data_size_limit,
+                heap_size=heap_size,
+            ),
+            offset,
         )
-
-
-class TransactionConfig(SoldersTransactionConfig):
-    """Inline execution configuration for an experimental v1 message.
-
-    ``priority_fee`` is the transaction's total priority fee in lamports.
-    Solathon requires positive compute-unit and loaded-account-data limits when
-    a v1 message is compiled or signed, rather than relying on implicit values.
-    """
 
     def validate_for_execution(self) -> None:
         if self.compute_unit_limit is None or self.compute_unit_limit <= 0:
@@ -327,57 +364,35 @@ class TransactionConfig(SoldersTransactionConfig):
                 "loaded_accounts_data_size_limit"
             )
 
-    @classmethod
-    def from_solders(cls, value: SoldersTransactionConfig) -> TransactionConfig:
-        if not isinstance(value, SoldersTransactionConfig):
-            raise TypeError("value must be a solders TransactionConfig")
-        return cls(
-            priority_fee=value.priority_fee,
-            compute_unit_limit=value.compute_unit_limit,
-            loaded_accounts_data_size_limit=value.loaded_accounts_data_size_limit,
-            heap_size=value.heap_size,
-        )
-
-    def to_solders(self) -> SoldersTransactionConfig:
-        return SoldersTransactionConfig(
-            priority_fee=self.priority_fee,
-            compute_unit_limit=self.compute_unit_limit,
-            loaded_accounts_data_size_limit=self.loaded_accounts_data_size_limit,
-            heap_size=self.heap_size,
-        )
-
 
 class MessageV0(Message):
-    """A v0 message with address lookup table support."""
+    """A pure-Python v0 message with Address Lookup Table (ALT) support."""
 
     VERSION = 0
-    VERSION_PREFIX = bytes([0x80])
+    VERSION_PREFIX = b"\x80"
+
+    __slots__ = ("address_table_lookups",)
 
     def __init__(
         self,
-        header: MessageHeader | SoldersMessageHeader,
-        account_keys: Sequence[PublicKey | Pubkey | str | bytes],
-        instructions: Sequence[CompiledInstruction | SoldersCompiledInstruction],
-        recent_blockhash: str | Hash,
-        address_table_lookups: Sequence[
-            MessageAddressTableLookup | SoldersMessageAddressTableLookup
-        ],
+        header: MessageHeader,
+        account_keys: Sequence[PublicKeyLike],
+        instructions: Sequence[CompiledInstruction],
+        recent_blockhash: str,
+        address_table_lookups: Sequence[MessageAddressTableLookup],
     ) -> None:
         normalized_instructions = [
             _compiled_instruction(instruction) for instruction in instructions
         ]
         super().__init__(
-            _message_header(header),
+            header,
             [_public_key(key) for key in account_keys],
             normalized_instructions,
             str(recent_blockhash),
         )
-        self.address_table_lookups = [
-            lookup
-            if isinstance(lookup, MessageAddressTableLookup)
-            else MessageAddressTableLookup.from_solders(lookup)
-            for lookup in address_table_lookups
-        ]
+        self.address_table_lookups: list[MessageAddressTableLookup] = list(
+            address_table_lookups
+        )
 
     @property
     def static_account_keys(self) -> list[PublicKey]:
@@ -416,143 +431,408 @@ class MessageV0(Message):
             return super().is_account_writable(index)
         return index < static_count + self._loaded_writable_count
 
+    def sanitize(self) -> None:
+        static_count = len(self.account_keys)
+        loaded_writable = self._loaded_writable_count
+        loaded_readonly = self._loaded_readonly_count
+        total_accounts = static_count + loaded_writable + loaded_readonly
+
+        if total_accounts > 256:
+            raise ValueError("Invalid MessageV0: total account keys exceed 256")
+
+        h = self.header
+        if not (0 <= h.num_required_signatures <= 255):
+            raise ValueError("Invalid MessageV0: num_required_signatures out of range")
+        if not (0 <= h.num_readonly_signed_accounts <= 255):
+            raise ValueError(
+                "Invalid MessageV0: num_readonly_signed_accounts out of range"
+            )
+        if not (0 <= h.num_readonly_unsigned_accounts <= 255):
+            raise ValueError(
+                "Invalid MessageV0: num_readonly_unsigned_accounts out of range"
+            )
+        if h.num_required_signatures + h.num_readonly_unsigned_accounts > static_count:
+            raise ValueError(
+                "Invalid MessageV0: header counts exceed static account keys"
+            )
+        if h.num_required_signatures > 0 and (
+            h.num_readonly_signed_accounts >= h.num_required_signatures
+        ):
+            raise ValueError("Invalid MessageV0: fee payer must be a writable signer")
+        if h.num_required_signatures == 0 and h.num_readonly_signed_accounts > 0:
+            raise ValueError("Invalid MessageV0: readonly signed exceeds signers")
+
+        for lookup in self.address_table_lookups:
+            if not lookup.writable_indexes and not lookup.readonly_indexes:
+                raise ValueError(
+                    "Invalid MessageV0: address table lookup must reference at least one account"
+                )
+
+        for ix in self.instructions:
+            if not (0 <= ix.program_id_index < static_count):
+                raise ValueError(
+                    "Invalid MessageV0: instruction program_id_index is out of bounds"
+                )
+            if ix.program_id_index == 0 and h.num_required_signatures > 0:
+                raise ValueError(
+                    "Invalid MessageV0: fee payer cannot be invoked as a program"
+                )
+            for acct_idx in ix.accounts:
+                if not (0 <= acct_idx < total_accounts):
+                    raise ValueError(
+                        "Invalid MessageV0: instruction account index is out of bounds"
+                    )
+
     @classmethod
     def compile(
         cls,
-        payer: PublicKey | Pubkey | str | bytes,
-        instructions: Iterable[Instruction | SoldersInstruction],
-        recent_blockhash: str | Hash,
-        lookup_tables: Iterable[
-            AddressLookupTableAccount | SoldersAddressLookupTableAccount
-        ] = (),
+        payer: PublicKeyLike,
+        instructions: Iterable[Instruction],
+        recent_blockhash: str,
+        lookup_tables: Iterable[AddressLookupTableAccount] = (),
     ) -> MessageV0:
-        native_instructions = [
-            _solders_instruction(instruction) for instruction in instructions
-        ]
-        native_tables = [
-            table.to_solders()
-            if isinstance(table, AddressLookupTableAccount)
-            else table
-            for table in lookup_tables
-        ]
+        payer_key = _public_key(payer)
+        instruction_list = list(instructions)
+        for ix in instruction_list:
+            if not isinstance(ix, Instruction):
+                raise TypeError("Instructions must be Instruction objects")
+
+        table_list = list(lookup_tables)
         if not all(
-            isinstance(table, SoldersAddressLookupTableAccount)
-            for table in native_tables
+            isinstance(table, AddressLookupTableAccount) for table in table_list
         ):
             raise TypeError(
-                "lookup_tables must contain Solathon or solders "
-                "AddressLookupTableAccount objects"
+                "lookup_tables must contain AddressLookupTableAccount objects"
             )
-        try:
-            message = SoldersMessageV0.try_compile(
-                _public_key(payer).to_solders(),
-                native_instructions,
-                native_tables,
-                Hash.from_string(str(recent_blockhash)),
-            )
-            message.sanitize()
-        except Exception as error:
-            raise _raise_solders_error("Could not compile MessageV0", error) from error
-        return cls.from_solders(message)
 
-    def to_solders(self) -> SoldersMessageV0:  # type: ignore[override]
-        try:
-            message = SoldersMessageV0(
-                _solders_header(self.header),
-                [key.to_solders() for key in self.account_keys],
-                Hash.from_string(self.recent_blockhash),
-                [
-                    _solders_compiled_instruction(instruction)
-                    for instruction in self.instructions
-                ],
-                [lookup.to_solders() for lookup in self.address_table_lookups],
-            )
-            message.sanitize()
-            return message
-        except Exception as error:
-            raise _raise_solders_error("Invalid MessageV0", error) from error
+        # Validate blockhash early
+        bh_str = str(recent_blockhash)
+        if len(b58decode(bh_str)) != PUBLIC_KEY_LENGTH:
+            raise ValueError("Could not compile MessageV0: invalid recent blockhash")
 
-    @classmethod
-    def from_solders(  # type: ignore[override]
-        cls, message: SoldersMessageV0
-    ) -> MessageV0:
-        if not isinstance(message, SoldersMessageV0):
-            raise TypeError("message must be a solders MessageV0")
-        try:
-            message.sanitize()
-        except Exception as error:
-            raise _raise_solders_error("Invalid MessageV0", error) from error
-        return cls(
-            message.header,
-            list(message.account_keys),
-            list(message.instructions),
-            message.recent_blockhash,
-            [
-                MessageAddressTableLookup.from_solders(lookup)
-                for lookup in message.address_table_lookups
-            ],
+        # Step 1: Collect unique accounts, tracking signer, writable, and invoked status.
+        # Matches Solana's CompileKeys canonical ordering & ALT compression rules:
+        # - Fee payer, signers, and invoked program IDs MUST stay in static_account_keys.
+        # - Non-signer, non-invoked accounts can be compressed into lookup tables.
+        is_signer_map: dict[PublicKey, bool] = {payer_key: True}
+        is_writable_map: dict[PublicKey, bool] = {payer_key: True}
+        is_invoked_map: dict[PublicKey, bool] = {}
+
+        for ix in instruction_list:
+            prog_key = _public_key(ix.program_id)
+            is_invoked_map[prog_key] = True
+            if prog_key not in is_signer_map:
+                is_signer_map[prog_key] = False
+                is_writable_map[prog_key] = False
+
+            for meta in ix.keys:
+                pk = _public_key(meta.public_key)
+                if pk in is_signer_map:
+                    if meta.is_signer:
+                        is_signer_map[pk] = True
+                    if meta.is_writable:
+                        is_writable_map[pk] = True
+                else:
+                    is_signer_map[pk] = meta.is_signer
+                    is_writable_map[pk] = meta.is_writable
+
+        # Partition accounts (preserving insertion/deterministic order; payer always first).
+        writable_signers: list[PublicKey] = [payer_key]
+        readonly_signers: list[PublicKey] = []
+        writable_non_signers: list[PublicKey] = []
+        readonly_non_signers: list[PublicKey] = []
+
+        for pk, signer_flag in is_signer_map.items():
+            if pk == payer_key:
+                continue
+            writable_flag = is_writable_map[pk]
+            if signer_flag:
+                if writable_flag:
+                    writable_signers.append(pk)
+                else:
+                    readonly_signers.append(pk)
+            elif writable_flag:
+                writable_non_signers.append(pk)
+            else:
+                readonly_non_signers.append(pk)
+
+        # Step 2: Match eligible non-signer, non-invoked accounts against lookup tables.
+        remaining_writable = {
+            pk for pk in writable_non_signers if not is_invoked_map.get(pk, False)
+        }
+        remaining_readonly = {
+            pk for pk in readonly_non_signers if not is_invoked_map.get(pk, False)
+        }
+
+        lookups: list[MessageAddressTableLookup] = []
+        loaded_writable: list[PublicKey] = []
+        loaded_readonly: list[PublicKey] = []
+
+        for table in table_list:
+            if not remaining_writable and not remaining_readonly:
+                break
+            w_idx = bytearray()
+            r_idx = bytearray()
+            for idx, addr in enumerate(table.addresses):
+                if addr in remaining_writable:
+                    w_idx.append(idx)
+                    loaded_writable.append(addr)
+                    remaining_writable.remove(addr)
+                elif addr in remaining_readonly:
+                    r_idx.append(idx)
+                    loaded_readonly.append(addr)
+                    remaining_readonly.remove(addr)
+            if w_idx or r_idx:
+                lookups.append(
+                    MessageAddressTableLookup(
+                        account_key=table.key,
+                        writable_indexes=bytes(w_idx),
+                        readonly_indexes=bytes(r_idx),
+                    )
+                )
+
+        loaded_set = set(loaded_writable) | set(loaded_readonly)
+        static_writable_non_signers = [
+            pk for pk in writable_non_signers if pk not in loaded_set
+        ]
+        static_readonly_non_signers = [
+            pk for pk in readonly_non_signers if pk not in loaded_set
+        ]
+
+        static_keys = [
+            *writable_signers,
+            *readonly_signers,
+            *static_writable_non_signers,
+            *static_readonly_non_signers,
+        ]
+        all_keys = [*static_keys, *loaded_writable, *loaded_readonly]
+        if len(all_keys) > 256:
+            raise ValueError(
+                "Could not compile MessageV0: transaction exceeds 256 accounts"
+            )
+
+        key_index = {pk: idx for idx, pk in enumerate(all_keys)}
+        compiled_instructions = [
+            CompiledInstruction(
+                accounts=bytes(
+                    key_index[_public_key(meta.public_key)] for meta in ix.keys
+                ),
+                program_id_index=key_index[_public_key(ix.program_id)],
+                data=ix.data if type(ix.data) is bytes else bytes(ix.data),
+            )
+            for ix in instruction_list
+        ]
+
+        header = MessageHeader(
+            num_required_signatures=len(writable_signers) + len(readonly_signers),
+            num_readonly_signed_accounts=len(readonly_signers),
+            num_readonly_unsigned_accounts=len(static_readonly_non_signers),
         )
+        message = cls(
+            header=header,
+            account_keys=static_keys,
+            instructions=compiled_instructions,
+            recent_blockhash=bh_str,
+            address_table_lookups=lookups,
+        )
+        message.sanitize()
+        return message
 
     def serialize(self) -> bytes:
-        return to_bytes_versioned(self.to_solders())
+        self.sanitize()
+        recent_blockhash = b58decode(self.recent_blockhash)
+        if len(recent_blockhash) != PUBLIC_KEY_LENGTH:
+            raise ValueError("Invalid MessageV0: recent blockhash must be 32 bytes")
+
+        h = self.header
+        out = bytearray()
+        out.append(0x80)
+        out.append(h.num_required_signatures)
+        out.append(h.num_readonly_signed_accounts)
+        out.append(h.num_readonly_unsigned_accounts)
+
+        _append_shortvec(out, len(self.account_keys))
+        for pk in self.account_keys:
+            out.extend(pk._bytes)
+
+        out.extend(recent_blockhash)
+
+        _append_shortvec(out, len(self.instructions))
+        for ix in self.instructions:
+            out.append(ix.program_id_index)
+            accounts = ix.accounts if type(ix.accounts) is bytes else bytes(ix.accounts)
+            _append_shortvec(out, len(accounts))
+            out.extend(accounts)
+            data = ix.data if type(ix.data) is bytes else bytes(ix.data)
+            _append_shortvec(out, len(data))
+            out.extend(data)
+
+        _append_shortvec(out, len(self.address_table_lookups))
+        for lookup in self.address_table_lookups:
+            out.extend(lookup.account_key._bytes)
+            _append_shortvec(out, len(lookup.writable_indexes))
+            out.extend(lookup.writable_indexes)
+            _append_shortvec(out, len(lookup.readonly_indexes))
+            out.extend(lookup.readonly_indexes)
+
+        return bytes(out)
+
+    @classmethod
+    def _from_buffer_at(
+        cls,
+        raw: bytes,
+        offset: int,
+        *,
+        sanitize: bool = True,
+    ) -> tuple[MessageV0, int]:
+        buf_len = len(raw)
+        if offset >= buf_len or raw[offset] != 0x80:
+            raise ValueError("Buffer does not contain a v0 message")
+        offset += 1
+
+        if offset + 3 > buf_len:
+            raise ValueError("Invalid MessageV0: buffer ended inside header")
+        header = MessageHeader(raw[offset], raw[offset + 1], raw[offset + 2])
+        offset += 3
+
+        num_keys, offset = decode_length_at(raw, offset)
+        keys_end = offset + num_keys * PUBLIC_KEY_LENGTH
+        if keys_end > buf_len:
+            raise ValueError("Invalid MessageV0: buffer ended inside account keys")
+        account_keys = [
+            PublicKey._from_trusted_bytes(raw[pos : pos + PUBLIC_KEY_LENGTH])
+            for pos in range(offset, keys_end, PUBLIC_KEY_LENGTH)
+        ]
+        offset = keys_end
+
+        if offset + PUBLIC_KEY_LENGTH > buf_len:
+            raise ValueError("Invalid MessageV0: buffer ended inside recent blockhash")
+        recent_blockhash = b58encode_str(raw[offset : offset + PUBLIC_KEY_LENGTH])
+        offset += PUBLIC_KEY_LENGTH
+
+        num_instructions, offset = decode_length_at(raw, offset)
+        instructions: list[CompiledInstruction] = []
+        for _ in range(num_instructions):
+            if offset >= buf_len:
+                raise ValueError("Invalid MessageV0: buffer ended inside instruction")
+            program_id_index = raw[offset]
+            offset += 1
+
+            num_accounts, offset = decode_length_at(raw, offset)
+            accounts_end = offset + num_accounts
+            if accounts_end > buf_len:
+                raise ValueError(
+                    "Invalid MessageV0: buffer ended inside instruction accounts"
+                )
+            accounts = raw[offset:accounts_end]
+            offset = accounts_end
+
+            data_len, offset = decode_length_at(raw, offset)
+            data_end = offset + data_len
+            if data_end > buf_len:
+                raise ValueError(
+                    "Invalid MessageV0: buffer ended inside instruction data"
+                )
+            data = raw[offset:data_end]
+            offset = data_end
+
+            instructions.append(
+                CompiledInstruction(
+                    accounts=accounts,
+                    program_id_index=program_id_index,
+                    data=data,
+                )
+            )
+
+        num_lookups, offset = decode_length_at(raw, offset)
+        lookups: list[MessageAddressTableLookup] = []
+        for _ in range(num_lookups):
+            if offset + PUBLIC_KEY_LENGTH > buf_len:
+                raise ValueError(
+                    "Invalid MessageV0: buffer ended inside address table lookup"
+                )
+            table_key = PublicKey._from_trusted_bytes(
+                raw[offset : offset + PUBLIC_KEY_LENGTH]
+            )
+            offset += PUBLIC_KEY_LENGTH
+
+            w_len, offset = decode_length_at(raw, offset)
+            if offset + w_len > buf_len:
+                raise ValueError(
+                    "Invalid MessageV0: buffer ended inside writable lookup indexes"
+                )
+            w_idx = raw[offset : offset + w_len]
+            offset += w_len
+
+            r_len, offset = decode_length_at(raw, offset)
+            if offset + r_len > buf_len:
+                raise ValueError(
+                    "Invalid MessageV0: buffer ended inside readonly lookup indexes"
+                )
+            r_idx = raw[offset : offset + r_len]
+            offset += r_len
+
+            lookups.append(MessageAddressTableLookup(table_key, w_idx, r_idx))
+
+        message = cls(header, account_keys, instructions, recent_blockhash, lookups)
+        if sanitize:
+            message.sanitize()
+        return message, offset
 
     @classmethod
     def from_buffer(cls, buffer: bytes | bytearray | memoryview) -> MessageV0:
         if not isinstance(buffer, (bytes, bytearray, memoryview)):
             raise TypeError("Versioned message buffer must be bytes-like")
-        try:
-            message = from_bytes_versioned(bytes(buffer))
-        except Exception as error:
-            raise _raise_solders_error("Invalid versioned message", error) from error
-        if not isinstance(message, SoldersMessageV0):
-            raise ValueError("Buffer does not contain a v0 message")
-        return cls.from_solders(message)
+        raw = bytes(buffer) if type(buffer) is not bytes else buffer
+        message, end_offset = cls._from_buffer_at(raw, 0, sanitize=True)
+        if end_offset != len(raw):
+            raise ValueError("Invalid MessageV0: trailing bytes after message")
+        return message
 
 
 class MessageV1(Message):
     """Experimental SIMD-0385 v1 message with inline execution limits.
 
     V1 messages do not support address lookup tables. Compute Budget program
-    instructions are also rejected because v1 carries those settings inline
-    and would otherwise silently ignore the instructions.
+    instructions are rejected because v1 carries those settings inline via
+    :class:`TransactionConfig`.
     """
 
     VERSION = 1
-    VERSION_PREFIX = bytes([0x81])
-    MAX_TRANSACTION_SIZE = MAX_TRANSACTION_SIZE
+    VERSION_PREFIX = b"\x81"
+    MAX_TRANSACTION_SIZE = V1_MAX_TRANSACTION_SIZE
     MAX_ADDRESSES = V1_MAX_ADDRESSES
     MAX_INSTRUCTIONS = V1_MAX_INSTRUCTIONS
     MAX_SIGNATURES = V1_MAX_SIGNATURES
-    MIN_HEAP_SIZE = MIN_HEAP_SIZE
-    MAX_HEAP_SIZE = MAX_HEAP_SIZE
-    DEFAULT_HEAP_SIZE = DEFAULT_HEAP_SIZE
+    MIN_HEAP_SIZE = V1_MIN_HEAP_SIZE
+    MAX_HEAP_SIZE = V1_MAX_HEAP_SIZE
+    DEFAULT_HEAP_SIZE = V1_DEFAULT_HEAP_SIZE
+
+    __slots__ = ("config",)
 
     def __init__(
         self,
-        header: MessageHeader | SoldersMessageHeader,
-        account_keys: Sequence[PublicKey | Pubkey | str | bytes],
-        instructions: Sequence[CompiledInstruction | SoldersCompiledInstruction],
-        recent_blockhash: str | Hash,
-        config: TransactionConfig | SoldersTransactionConfig,
+        header: MessageHeader,
+        account_keys: Sequence[PublicKeyLike],
+        instructions: Sequence[CompiledInstruction],
+        recent_blockhash: str,
+        config: TransactionConfig,
         address_table_lookups: Sequence[object] = (),
     ) -> None:
         if address_table_lookups:
             raise ValueError("MessageV1 does not support address lookup tables")
-        normalized_config = (
-            config
-            if isinstance(config, TransactionConfig)
-            else TransactionConfig.from_solders(config)
-        )
+        if not isinstance(config, TransactionConfig):
+            raise TypeError("config must be a TransactionConfig")
         normalized_instructions = [
             _compiled_instruction(instruction) for instruction in instructions
         ]
         super().__init__(
-            _message_header(header),
+            header,
             [_public_key(key) for key in account_keys],
             normalized_instructions,
             str(recent_blockhash),
         )
-        self.config = normalized_config
+        self.config = config
 
     @property
     def static_account_keys(self) -> list[PublicKey]:
@@ -566,137 +846,313 @@ class MessageV1(Message):
     def address_table_lookups(self) -> tuple[MessageAddressTableLookup, ...]:
         return ()
 
-    @classmethod
-    def compile(
-        cls,
-        payer: PublicKey | Pubkey | str | bytes,
-        instructions: Iterable[Instruction | SoldersInstruction],
-        recent_blockhash: str | Hash,
-        config: TransactionConfig | SoldersTransactionConfig,
-        lookup_tables: Iterable[object] = (),
-    ) -> MessageV1:
-        if list(lookup_tables):
-            raise ValueError("MessageV1 does not support address lookup tables")
-        normalized_config = (
-            config
-            if isinstance(config, TransactionConfig)
-            else TransactionConfig.from_solders(config)
-        )
-        normalized_config.validate_for_execution()
-        instruction_list = list(instructions)
-        if any(_is_compute_budget_instruction(item) for item in instruction_list):
+    def sanitize(self) -> None:
+        num_keys = len(self.account_keys)
+        num_ixs = len(self.instructions)
+        h = self.header
+
+        if num_keys > self.MAX_ADDRESSES:
             raise ValueError(
-                "Compute Budget program instructions are no-ops in MessageV1; "
-                "set their values on TransactionConfig instead"
+                f"Invalid MessageV1: account_keys ({num_keys}) exceeds {self.MAX_ADDRESSES}"
             )
-        try:
-            message = SoldersMessageV1.try_compile(
-                _public_key(payer).to_solders(),
-                [_solders_instruction(item) for item in instruction_list],
-                Hash.from_string(str(recent_blockhash)),
-                normalized_config.to_solders(),
+        if num_ixs > self.MAX_INSTRUCTIONS:
+            raise ValueError(
+                f"Invalid MessageV1: instructions ({num_ixs}) exceeds {self.MAX_INSTRUCTIONS}"
             )
-            message.validate()
-        except Exception as error:
-            raise _raise_solders_error("Could not compile MessageV1", error) from error
-        return cls.from_solders(message)
+        if not (1 <= h.num_required_signatures <= self.MAX_SIGNATURES):
+            raise ValueError(
+                f"Invalid MessageV1: num_required_signatures must be 1..{self.MAX_SIGNATURES}"
+            )
+        if h.num_readonly_signed_accounts >= h.num_required_signatures:
+            raise ValueError("Invalid MessageV1: fee payer must be a writable signer")
+        if h.num_required_signatures + h.num_readonly_unsigned_accounts > num_keys:
+            raise ValueError(
+                "Invalid MessageV1: header counts exceed account_keys length"
+            )
+
+        for ix in self.instructions:
+            if not (0 <= ix.program_id_index < num_keys):
+                raise ValueError(
+                    "Invalid MessageV1: instruction program_id_index is out of bounds"
+                )
+            if ix.program_id_index == 0:
+                raise ValueError(
+                    "Invalid MessageV1: fee payer cannot be invoked as a program"
+                )
+            if len(ix.accounts) > 255:
+                raise ValueError("Invalid MessageV1: instruction accounts exceed 255")
+            if len(ix.data) > 65535:
+                raise ValueError(
+                    "Invalid MessageV1: instruction data exceeds 65535 bytes"
+                )
+            for acct_idx in ix.accounts:
+                if not (0 <= acct_idx < num_keys):
+                    raise ValueError(
+                        "Invalid MessageV1: instruction account index is out of bounds"
+                    )
 
     def _validate_execution_invariants(self) -> None:
         self.config.validate_for_execution()
-        try:
-            message = self.to_solders()
-        except ValueError:
-            raise
-        for instruction in message.instructions:
-            program_index = instruction.program_id_index
-            if (
-                program_index < len(message.account_keys)
-                and message.account_keys[program_index] == _COMPUTE_BUDGET_PROGRAM_ID
-            ):
+        self.sanitize()
+        for ix in self.instructions:
+            if self.account_keys[ix.program_id_index] == _COMPUTE_BUDGET_PROGRAM_ID:
                 raise ValueError(
                     "Compute Budget program instructions are no-ops in MessageV1; "
                     "set their values on TransactionConfig instead"
                 )
 
-    def to_solders(self) -> SoldersMessageV1:  # type: ignore[override]
-        try:
-            message = SoldersMessageV1(
-                _solders_header(self.header),
-                self.config.to_solders(),
-                Hash.from_string(self.recent_blockhash),
-                [key.to_solders() for key in self.account_keys],
-                [
-                    _solders_compiled_instruction(instruction)
-                    for instruction in self.instructions
-                ],
-            )
-            message.sanitize()
-            message.validate()
-            return message
-        except Exception as error:
-            raise _raise_solders_error("Invalid MessageV1", error) from error
-
     @classmethod
-    def from_solders(  # type: ignore[override]
-        cls, message: SoldersMessageV1
+    def compile(
+        cls,
+        payer: PublicKeyLike,
+        instructions: Iterable[Instruction],
+        recent_blockhash: str,
+        config: TransactionConfig,
+        lookup_tables: Iterable[object] = (),
     ) -> MessageV1:
-        if not isinstance(message, SoldersMessageV1):
-            raise TypeError("message must be a solders MessageV1")
-        try:
-            message.sanitize()
-            message.validate()
-        except Exception as error:
-            raise _raise_solders_error("Invalid MessageV1", error) from error
-        return cls(
-            message.header,
-            list(message.account_keys),
-            list(message.instructions),
-            message.lifetime_specifier,
-            TransactionConfig.from_solders(message.config),
+        if list(lookup_tables):
+            raise ValueError("MessageV1 does not support address lookup tables")
+        if not isinstance(config, TransactionConfig):
+            raise TypeError("config must be a TransactionConfig")
+        config.validate_for_execution()
+
+        instruction_list = list(instructions)
+        for ix in instruction_list:
+            if not isinstance(ix, Instruction):
+                raise TypeError("Instructions must be Instruction objects")
+        if any(_is_compute_budget_instruction(item) for item in instruction_list):
+            raise ValueError(
+                "Compute Budget program instructions are no-ops in MessageV1; "
+                "set their values on TransactionConfig instead"
+            )
+
+        payer_key = _public_key(payer)
+        bh_str = str(recent_blockhash)
+        if len(b58decode(bh_str)) != PUBLIC_KEY_LENGTH:
+            raise ValueError("Could not compile MessageV1: invalid recent blockhash")
+
+        is_signer_map: dict[PublicKey, bool] = {payer_key: True}
+        is_writable_map: dict[PublicKey, bool] = {payer_key: True}
+
+        for ix in instruction_list:
+            prog_key = _public_key(ix.program_id)
+            if prog_key not in is_signer_map:
+                is_signer_map[prog_key] = False
+                is_writable_map[prog_key] = False
+            for meta in ix.keys:
+                pk = _public_key(meta.public_key)
+                if pk in is_signer_map:
+                    if meta.is_signer:
+                        is_signer_map[pk] = True
+                    if meta.is_writable:
+                        is_writable_map[pk] = True
+                else:
+                    is_signer_map[pk] = meta.is_signer
+                    is_writable_map[pk] = meta.is_writable
+
+        writable_signers: list[PublicKey] = [payer_key]
+        readonly_signers: list[PublicKey] = []
+        writable_non_signers: list[PublicKey] = []
+        readonly_non_signers: list[PublicKey] = []
+
+        for pk, signer_flag in is_signer_map.items():
+            if pk == payer_key:
+                continue
+            writable_flag = is_writable_map[pk]
+            if signer_flag:
+                if writable_flag:
+                    writable_signers.append(pk)
+                else:
+                    readonly_signers.append(pk)
+            elif writable_flag:
+                writable_non_signers.append(pk)
+            else:
+                readonly_non_signers.append(pk)
+
+        account_keys = [
+            *writable_signers,
+            *readonly_signers,
+            *writable_non_signers,
+            *readonly_non_signers,
+        ]
+        key_index = {pk: idx for idx, pk in enumerate(account_keys)}
+        compiled_instructions = [
+            CompiledInstruction(
+                accounts=bytes(
+                    key_index[_public_key(meta.public_key)] for meta in ix.keys
+                ),
+                program_id_index=key_index[_public_key(ix.program_id)],
+                data=ix.data if type(ix.data) is bytes else bytes(ix.data),
+            )
+            for ix in instruction_list
+        ]
+
+        header = MessageHeader(
+            num_required_signatures=len(writable_signers) + len(readonly_signers),
+            num_readonly_signed_accounts=len(readonly_signers),
+            num_readonly_unsigned_accounts=len(readonly_non_signers),
         )
+        message = cls(
+            header=header,
+            account_keys=account_keys,
+            instructions=compiled_instructions,
+            recent_blockhash=bh_str,
+            config=config,
+        )
+        message.sanitize()
+        return message
 
     def serialize(self) -> bytes:
-        return to_bytes_versioned(self.to_solders())
+        """Serialize SIMD-0385 v1 message into canonical binary layout."""
+        self.sanitize()
+        lifetime = b58decode(self.recent_blockhash)
+        if len(lifetime) != PUBLIC_KEY_LENGTH:
+            raise ValueError("Invalid MessageV1: lifetime_specifier must be 32 bytes")
+
+        h = self.header
+        out = bytearray()
+        # 1. Version byte (0x81)
+        out.append(0x81)
+        # 2. Legacy header (3 bytes)
+        out.append(h.num_required_signatures)
+        out.append(h.num_readonly_signed_accounts)
+        out.append(h.num_readonly_unsigned_accounts)
+        # 3. TransactionConfigMask (u32 LE)
+        out.extend(_PACK_U32(self.config.mask))
+        # 4. LifetimeSpecifier (32 bytes)
+        out.extend(lifetime)
+        # 5. NumInstructions (u8) + NumAddresses (u8)
+        out.append(len(self.instructions))
+        out.append(len(self.account_keys))
+        # 6. Inline addresses
+        for pk in self.account_keys:
+            out.extend(pk._bytes)
+        # 7. ConfigValues (4-byte aligned slots according to popcount(mask))
+        out.extend(self.config.serialize_values())
+        # 8. InstructionHeaders: [(program_id_index: u8, num_accounts: u8, data_len: u16 LE)]
+        payloads = bytearray()
+        for ix in self.instructions:
+            accounts = ix.accounts if type(ix.accounts) is bytes else bytes(ix.accounts)
+            data = ix.data if type(ix.data) is bytes else bytes(ix.data)
+            out.extend(
+                _PACK_V1_IX_HEADER(ix.program_id_index, len(accounts), len(data))
+            )
+            payloads.extend(accounts)
+            payloads.extend(data)
+        # 9. InstructionPayloads
+        out.extend(payloads)
+        return bytes(out)
+
+    @classmethod
+    def _from_buffer_at(
+        cls,
+        raw: bytes,
+        offset: int,
+        *,
+        sanitize: bool = True,
+    ) -> tuple[MessageV1, int]:
+        buf_len = len(raw)
+        if offset >= buf_len or raw[offset] != 0x81:
+            raise ValueError("Buffer does not contain a v1 message")
+        # Fixed header size: 1 (ver) + 3 (header) + 4 (mask) + 32 (lifetime) + 2 (counts) = 42
+        if offset + 42 > buf_len:
+            raise ValueError("Invalid MessageV1: buffer too short for header")
+
+        header = MessageHeader(raw[offset + 1], raw[offset + 2], raw[offset + 3])
+        (mask,) = _UNPACK_U32(raw, offset + 4)
+        lifetime = b58encode_str(raw[offset + 8 : offset + 40])
+        num_instructions = raw[offset + 40]
+        num_addresses = raw[offset + 41]
+        offset += 42
+
+        if num_addresses > cls.MAX_ADDRESSES:
+            raise ValueError(
+                f"Invalid MessageV1: address count {num_addresses} exceeds {cls.MAX_ADDRESSES}"
+            )
+        if num_instructions > cls.MAX_INSTRUCTIONS:
+            raise ValueError(
+                f"Invalid MessageV1: instruction count {num_instructions} exceeds {cls.MAX_INSTRUCTIONS}"
+            )
+
+        keys_end = offset + num_addresses * PUBLIC_KEY_LENGTH
+        if keys_end > buf_len:
+            raise ValueError("Invalid MessageV1: buffer ended inside addresses")
+        account_keys = [
+            PublicKey._from_trusted_bytes(raw[pos : pos + PUBLIC_KEY_LENGTH])
+            for pos in range(offset, keys_end, PUBLIC_KEY_LENGTH)
+        ]
+        offset = keys_end
+
+        config, offset = TransactionConfig.deserialize_values(mask, raw, offset)
+
+        ix_headers_end = offset + num_instructions * 4
+        if ix_headers_end > buf_len:
+            raise ValueError(
+                "Invalid MessageV1: buffer ended inside instruction headers"
+            )
+        ix_headers = [
+            _UNPACK_V1_IX_HEADER(raw, pos) for pos in range(offset, ix_headers_end, 4)
+        ]
+        offset = ix_headers_end
+
+        instructions: list[CompiledInstruction] = []
+        for program_id_index, num_accounts, data_len in ix_headers:
+            payload_end = offset + num_accounts + data_len
+            if payload_end > buf_len:
+                raise ValueError(
+                    "Invalid MessageV1: buffer ended inside instruction payloads"
+                )
+            accounts = raw[offset : offset + num_accounts]
+            offset += num_accounts
+            data = raw[offset : offset + data_len]
+            offset += data_len
+            instructions.append(
+                CompiledInstruction(
+                    accounts=accounts,
+                    program_id_index=program_id_index,
+                    data=data,
+                )
+            )
+
+        message = cls(header, account_keys, instructions, lifetime, config)
+        if sanitize:
+            message.sanitize()
+        return message, offset
 
     @classmethod
     def from_buffer(cls, buffer: bytes | bytearray | memoryview) -> MessageV1:
         if not isinstance(buffer, (bytes, bytearray, memoryview)):
             raise TypeError("Versioned message buffer must be bytes-like")
-        try:
-            message = from_bytes_versioned(bytes(buffer))
-        except Exception as error:
-            raise _raise_solders_error("Invalid versioned message", error) from error
-        if not isinstance(message, SoldersMessageV1):
-            raise ValueError("Buffer does not contain a v1 message")
-        return cls.from_solders(message)
+        raw = bytes(buffer) if type(buffer) is not bytes else buffer
+        message, end_offset = cls._from_buffer_at(raw, 0, sanitize=True)
+        if end_offset != len(raw):
+            raise ValueError("Invalid MessageV1: trailing bytes after message")
+        return message
 
 
 VersionedMessage = MessageV0 | MessageV1
 
 
 class VersionedTransaction:
-    """A signed v0 or experimental v1 transaction."""
+    """A pure-Python signed v0 or experimental v1 transaction."""
+
+    __slots__ = ("message", "signers", "signatures", "_trusted_sigs")
 
     def __init__(
         self,
-        message: VersionedMessage | SoldersMessageV0 | SoldersMessageV1,
-        signers: Iterable[Keypair | SoldersKeypair] = (),
+        message: VersionedMessage,
+        signers: Iterable[Keypair] = (),
     ) -> None:
-        if isinstance(message, SoldersMessageV0):
-            message = MessageV0.from_solders(message)
-        elif isinstance(message, SoldersMessageV1):
-            message = MessageV1.from_solders(message)
-        elif not isinstance(message, (MessageV0, MessageV1)):
+        if not isinstance(message, (MessageV0, MessageV1)):
             raise TypeError("message must be a v0 or v1 message")
-        self.message = message
-        self.signers = list(signers)
-        if not all(
-            isinstance(signer, (Keypair, SoldersKeypair)) for signer in self.signers
-        ):
-            raise TypeError("signers must contain Solathon or solders Keypair objects")
-        self.signatures = [
+        self.message: VersionedMessage = message
+        self.signers: list[Keypair] = list(signers)
+        if not all(isinstance(signer, Keypair) for signer in self.signers):
+            raise TypeError("signers must contain Keypair objects")
+        self.signatures: list[bytes] = [
             DEFAULT_SIGNATURE for _ in range(message.header.num_required_signatures)
         ]
+        self._trusted_sigs: tuple[bytes, tuple[bytes, ...]] | None = None
 
     @property
     def recent_blockhash(self) -> str:
@@ -715,10 +1171,6 @@ class VersionedTransaction:
         count = self.message.header.num_required_signatures
         return self.message.static_account_keys[:count]
 
-    @staticmethod
-    def _solders_keypair(value: Keypair | SoldersKeypair) -> SoldersKeypair:
-        return value.to_solders() if isinstance(value, Keypair) else value
-
     def sign(self) -> None:
         message_data = self._message_data()
         signer_indices = {
@@ -726,179 +1178,129 @@ class VersionedTransaction:
             for index, public_key in enumerate(self._required_signer_keys())
         }
         for signer in self.signers:
-            native_signer = self._solders_keypair(signer)
-            public_key = PublicKey.from_solders(native_signer.pubkey())
-            index = signer_indices.get(public_key)
+            index = signer_indices.get(signer.public_key)
             if index is None:
                 raise ValueError("Signer is not required by the versioned message")
-            self.signatures[index] = bytes(native_signer.sign_message(message_data))
+            self.signatures[index] = signer.sign(message_data).signature
+        if len(self.signers) == len(self.signatures):
+            self._trusted_sigs = (message_data, tuple(self.signatures))
+        else:
+            self._trusted_sigs = None
 
     def add_signature(
         self,
-        public_key: PublicKey | Pubkey | str | bytes,
+        public_key: PublicKeyLike,
         signature: bytes | bytearray | memoryview | Signature,
     ) -> None:
         normalized_key = _public_key(public_key)
-        raw_signature = bytes(signature)
-        if len(raw_signature) != Signature.LENGTH:
-            raise ValueError(f"Signature must contain {Signature.LENGTH} bytes")
+        raw_signature = (
+            signature._bytes if isinstance(signature, Signature) else bytes(signature)
+        )
+        if len(raw_signature) != SIGNATURE_LENGTH:
+            raise ValueError(f"Signature must contain {SIGNATURE_LENGTH} bytes")
         try:
             index = self._required_signer_keys().index(normalized_key)
         except ValueError as error:
             raise ValueError("Public key is not a required message signer") from error
-        native_signature = Signature.from_bytes(raw_signature)
-        if not native_signature.verify(
-            normalized_key.to_solders(), self._message_data()
-        ):
-            raise ValueError("Signature does not match the versioned message")
+        message_data = self._message_data()
+        try:
+            VerifyKey(normalized_key._bytes).verify(message_data, raw_signature)
+        except (BadSignatureError, TypeError, ValueError) as error:
+            raise ValueError(
+                "Signature does not match the versioned message"
+            ) from error
         self.signatures[index] = raw_signature
+        self._trusted_sigs = None
 
     def verify_signatures(self) -> bool:
-        if len(self.signatures) != len(self._required_signer_keys()):
+        required_keys = self._required_signer_keys()
+        if len(self.signatures) != len(required_keys):
             return False
         try:
             message_data = self._message_data()
         except ValueError:
             return False
-        for public_key, signature in zip(
-            self._required_signer_keys(), self.signatures, strict=True
-        ):
-            if signature == DEFAULT_SIGNATURE:
+        for public_key, signature in zip(required_keys, self.signatures, strict=True):
+            if signature == DEFAULT_SIGNATURE or len(signature) != SIGNATURE_LENGTH:
                 return False
             try:
-                valid = Signature.from_bytes(signature).verify(
-                    public_key.to_solders(), message_data
-                )
-            except (TypeError, ValueError):
-                return False
-            if not valid:
+                VerifyKey(public_key._bytes).verify(message_data, signature)
+            except (BadSignatureError, TypeError, ValueError):
                 return False
         return True
 
     def verify_present_signatures(self) -> bool:
-        if len(self.signatures) != len(self._required_signer_keys()):
+        required_keys = self._required_signer_keys()
+        if len(self.signatures) != len(required_keys):
             return False
         try:
             message_data = self._message_data()
         except ValueError:
             return False
-        for public_key, signature in zip(
-            self._required_signer_keys(), self.signatures, strict=True
-        ):
+        for public_key, signature in zip(required_keys, self.signatures, strict=True):
             if signature == DEFAULT_SIGNATURE:
                 continue
-            try:
-                valid = Signature.from_bytes(signature).verify(
-                    public_key.to_solders(), message_data
-                )
-            except (TypeError, ValueError):
+            if len(signature) != SIGNATURE_LENGTH:
                 return False
-            if not valid:
+            try:
+                VerifyKey(public_key._bytes).verify(message_data, signature)
+            except (BadSignatureError, TypeError, ValueError):
                 return False
         return True
 
-    def to_solders(self) -> SoldersVersionedTransaction:
+    def serialize(self, require_all_signatures: bool = True) -> bytes:
+        message_data = self._message_data()
         if len(self.signatures) != self.message.header.num_required_signatures:
             raise ValueError("Signature count does not match the versioned message")
-        try:
-            return SoldersVersionedTransaction.populate(
-                self.message.to_solders(),
-                [Signature.from_bytes(signature) for signature in self.signatures],
-            )
-        except Exception as error:
-            raise _raise_solders_error(
-                "Invalid versioned transaction", error
-            ) from error
 
-    @classmethod
-    def from_solders(
-        cls, transaction: SoldersVersionedTransaction
-    ) -> VersionedTransaction:
-        if not isinstance(transaction, SoldersVersionedTransaction):
-            raise TypeError("transaction must be a solders VersionedTransaction")
-        try:
-            transaction.sanitize()
-        except Exception as error:
-            raise _raise_solders_error(
-                "Invalid versioned transaction", error
-            ) from error
-        if isinstance(transaction.message, SoldersMessageV0):
-            message: VersionedMessage = MessageV0.from_solders(transaction.message)
-        elif isinstance(transaction.message, SoldersMessageV1):
-            message = MessageV1.from_solders(transaction.message)
+        current_tuple = tuple(self.signatures)
+        trusted = self._trusted_sigs
+        if trusted is None or trusted != (message_data, current_tuple):
+            if require_all_signatures:
+                if not self.verify_signatures():
+                    raise ValueError(
+                        "Versioned transaction signatures are invalid or incomplete"
+                    )
+            elif not self.verify_present_signatures():
+                raise ValueError("A present versioned transaction signature is invalid")
+            self._trusted_sigs = (message_data, current_tuple)
+
+        if isinstance(self.message, MessageV1):
+            # SIMD-0385 v1 wire format: message bytes followed directly by signatures
+            out = bytearray(message_data)
+            for sig in self.signatures:
+                out.extend(sig)
+            limit = V1_MAX_TRANSACTION_SIZE
         else:
-            raise ValueError("Legacy transactions are not versioned transactions")
-        result = cls(message)
-        result.signatures = [bytes(signature) for signature in transaction.signatures]
-        if len(result.signatures) != message.header.num_required_signatures:
-            raise ValueError("Signature count does not match the versioned message")
-        return result
+            # v0 wire format: shortvec(num_sigs) + signatures + message bytes
+            out = bytearray()
+            _append_shortvec(out, len(self.signatures))
+            for sig in self.signatures:
+                out.extend(sig)
+            out.extend(message_data)
+            limit = PACKET_DATA_SIZE
 
-    @classmethod
-    def _from_solders_unchecked(
-        cls, transaction: SoldersVersionedTransaction
-    ) -> VersionedTransaction:
-        """Decode the temporary unsanitized template allowed by Solana Pay."""
-
-        native_message = transaction.message
-        if isinstance(native_message, SoldersMessageV0):
-            message: VersionedMessage = MessageV0(
-                native_message.header,
-                list(native_message.account_keys),
-                list(native_message.instructions),
-                native_message.recent_blockhash,
-                list(native_message.address_table_lookups),
-            )
-        elif isinstance(native_message, SoldersMessageV1):
-            message = MessageV1(
-                native_message.header,
-                list(native_message.account_keys),
-                list(native_message.instructions),
-                native_message.lifetime_specifier,
-                TransactionConfig.from_solders(native_message.config),
-            )
-        else:
-            raise ValueError("Legacy transactions are not versioned transactions")
-        result = cls(message)
-        result.signatures = [bytes(signature) for signature in transaction.signatures]
-        if len(result.signatures) != message.header.num_required_signatures:
-            raise ValueError("Signature count does not match the versioned message")
-        return result
-
-    def serialize(self, require_all_signatures: bool = True) -> bytes:
-        if require_all_signatures:
-            if not self.verify_signatures():
-                raise ValueError(
-                    "Versioned transaction signatures are invalid or incomplete"
-                )
-        elif not self.verify_present_signatures():
-            raise ValueError("A present versioned transaction signature is invalid")
-        wire_transaction = bytes(self.to_solders())
-        limit = (
-            MAX_TRANSACTION_SIZE
-            if isinstance(self.message, MessageV1)
-            else PACKET_DATA_SIZE
-        )
-        if len(wire_transaction) > limit:
+        if len(out) > limit:
             raise ValueError(
                 f"Version {self.version} transaction exceeds the {limit}-byte limit"
             )
-        return wire_transaction
+        return bytes(out)
 
     @classmethod
     def populate(
         cls,
-        message: VersionedMessage | SoldersMessageV0 | SoldersMessageV1,
+        message: VersionedMessage,
         signatures: Sequence[bytes | bytearray | memoryview | Signature],
     ) -> VersionedTransaction:
         transaction = cls(message)
-        transaction.signatures = [bytes(signature) for signature in signatures]
+        transaction.signatures = [
+            sig._bytes if isinstance(sig, Signature) else bytes(sig)
+            for sig in signatures
+        ]
         if len(transaction.signatures) != message.header.num_required_signatures:
             raise ValueError("Signature count does not match the versioned message")
-        if any(
-            len(signature) != Signature.LENGTH for signature in transaction.signatures
-        ):
-            raise ValueError(f"Each signature must contain {Signature.LENGTH} bytes")
+        if any(len(sig) != SIGNATURE_LENGTH for sig in transaction.signatures):
+            raise ValueError(f"Each signature must contain {SIGNATURE_LENGTH} bytes")
         return transaction
 
     @classmethod
@@ -916,38 +1318,83 @@ class VersionedTransaction:
     ) -> VersionedTransaction:
         if not isinstance(buffer, (bytes, bytearray, memoryview)):
             raise TypeError("Versioned transaction buffer must be bytes-like")
-        raw = bytes(buffer)
+        raw = bytes(buffer) if type(buffer) is not bytes else buffer
         if not raw:
             raise ValueError("Versioned transaction buffer is empty")
-        try:
-            native_transaction = SoldersVersionedTransaction.from_bytes(raw)
-        except Exception as error:
-            raise _raise_solders_error(
-                "Invalid versioned transaction buffer", error
-            ) from error
-        transaction = (
-            cls.from_solders(native_transaction)
-            if sanitize
-            else cls._from_solders_unchecked(native_transaction)
-        )
-        limit = (
-            MAX_TRANSACTION_SIZE
-            if isinstance(transaction.message, MessageV1)
-            else PACKET_DATA_SIZE
-        )
-        if len(raw) > limit:
+
+        if raw[0] == 0x81:
+            # SIMD-0385 v1: message starts at offset 0, signatures at the tail
+            if len(raw) > V1_MAX_TRANSACTION_SIZE:
+                raise ValueError(
+                    f"Version 1 transaction exceeds the {V1_MAX_TRANSACTION_SIZE}-byte limit"
+                )
+            try:
+                message_v1, msg_end = MessageV1._from_buffer_at(
+                    raw, 0, sanitize=sanitize
+                )
+            except ValueError as error:
+                raise ValueError(f"Invalid versioned transaction: {error}") from error
+            num_sigs = message_v1.header.num_required_signatures
+            expected_end = msg_end + num_sigs * SIGNATURE_LENGTH
+            if expected_end != len(raw):
+                raise ValueError(
+                    "Invalid versioned transaction: signature bytes do not match header"
+                )
+            sigs = [
+                raw[pos : pos + SIGNATURE_LENGTH]
+                for pos in range(msg_end, expected_end, SIGNATURE_LENGTH)
+            ]
+            result = cls(message_v1)
+            result.signatures = sigs
+            return result
+
+        # v0: leading shortvec signature array + 0x80-prefixed message
+        if len(raw) > PACKET_DATA_SIZE:
             raise ValueError(
-                f"Version {transaction.version} transaction exceeds the "
-                f"{limit}-byte limit"
+                f"Version 0 transaction exceeds the {PACKET_DATA_SIZE}-byte limit"
             )
-        return transaction
+        try:
+            sig_count, offset = decode_length_at(raw, 0)
+        except ValueError as error:
+            raise ValueError(
+                f"Invalid versioned transaction buffer: {error}"
+            ) from error
+        sigs_end = offset + sig_count * SIGNATURE_LENGTH
+        if sigs_end >= len(raw):
+            raise ValueError(
+                "Invalid versioned transaction buffer: truncated signatures"
+            )
+        if raw[sigs_end] != 0x80:
+            raise ValueError("Legacy transactions are not versioned transactions")
+
+        sigs = [
+            raw[pos : pos + SIGNATURE_LENGTH]
+            for pos in range(offset, sigs_end, SIGNATURE_LENGTH)
+        ]
+        try:
+            message_v0, msg_end = MessageV0._from_buffer_at(
+                raw, sigs_end, sanitize=sanitize
+            )
+        except ValueError as error:
+            raise ValueError(f"Invalid versioned transaction: {error}") from error
+        if msg_end != len(raw):
+            raise ValueError("Invalid versioned transaction: trailing bytes")
+        if sig_count != message_v0.header.num_required_signatures:
+            raise ValueError("Signature count does not match the versioned message")
+        result = cls(message_v0)
+        result.signatures = sigs
+        return result
 
 
 __all__ = [
+    "LOOKUP_TABLE_MAX_ADDRESSES",
+    "LOOKUP_TABLE_META_SIZE",
     "AddressLookupTableAccount",
+    "AddressLookupTableState",
     "MessageAddressTableLookup",
     "MessageV0",
     "MessageV1",
     "TransactionConfig",
+    "VersionedMessage",
     "VersionedTransaction",
 ]

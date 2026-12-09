@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import math
 import time
-from typing import Any, Literal
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
+
+if TYPE_CHECKING:
+    from .core.instructions import NonceAccount
+    from .token import TokenAccount, TokenMint
+    from .versioned import AddressLookupTableAccount
 
 from .core.http import HTTPClient
 from .core.rpc import (
@@ -74,6 +81,11 @@ class Client:
         clean_response: bool = True,
         timeout: float = 30.0,
         http_client: httpx.Client | None = None,
+        *,
+        headers: Mapping[str, str] | None = None,
+        http2: bool = False,
+        max_retries: int = 0,
+        retry_backoff: float = 0.25,
     ):
         """
         Initializes the Solana RPC client.
@@ -82,10 +94,24 @@ class Client:
             endpoint (str): The RPC endpoint URL (any valid HTTP/HTTPS URL).
             local (bool, optional): Whether to skip endpoint validation. Defaults to False.
             clean_response (bool, optional): Whether to unwrap RPC responses. Defaults to True.
+            timeout (float, optional): Request timeout in seconds. Defaults to 30.0.
+            http_client (httpx.Client | None, optional): Optional caller-owned HTTPX client.
+            headers (Mapping[str, str] | None, optional): Extra HTTP headers for requests.
+            http2 (bool, optional): Enable HTTP/2 multiplexing (requires ``solathon[http2]``).
+            max_retries (int, optional): Automatic retries on 429/5xx/transport errors.
+            retry_backoff (float, optional): Base exponential backoff in seconds.
         """
         if not local and not endpoint.startswith(("http://", "https://")):
             raise ValueError("Invalid RPC endpoint. Must be a valid HTTP/HTTPS URL.")
-        self.http = HTTPClient(endpoint, timeout=timeout, client=http_client)
+        self.http = HTTPClient(
+            endpoint,
+            timeout=timeout,
+            client=http_client,
+            headers=headers,
+            http2=http2,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+        )
         self.endpoint = endpoint
         self.clean_response = clean_response
 
@@ -1261,3 +1287,184 @@ class Client:
         if self.clean_response:
             return [unwrap_rpc_envelope(response) for response in ordered]
         return ordered
+
+    # ========================================================================
+    # High-Level SDK Helpers
+    # ========================================================================
+
+    def is_connected(self) -> bool:
+        """Return True if the RPC endpoint responds healthy."""
+        try:
+            res = self.get_health()
+            if not self.clean_response and isinstance(res, dict):
+                return res.get("result") == "ok"
+            return res == "ok"
+        except Exception:
+            return False
+
+    def get_multiple_accounts_batched(
+        self,
+        pubkeys: Sequence[PublicKey | str],
+        *,
+        commitment: Commitment | None = None,
+        encoding: str = "base64",
+        data_slice: dict[str, int] | None = None,
+        min_context_slot: int | None = None,
+        chunk_size: int = 100,
+    ) -> list[AccountInfo | None]:
+        """Fetch an arbitrary number of accounts across batched 100-key RPC calls."""
+        if not 1 <= chunk_size <= 100:
+            raise ValueError("chunk_size must be between 1 and 100")
+        keys = [str(pk) for pk in pubkeys]
+        if not keys:
+            return []
+        config: dict[str, Any] = {"encoding": encoding}
+        if commitment:
+            config.update(validate_commitment(commitment))
+        if data_slice is not None:
+            config["dataSlice"] = data_slice
+        if min_context_slot is not None:
+            config["minContextSlot"] = min_context_slot
+        requests: list[tuple[str, list[Any] | None]] = [
+            ("getMultipleAccounts", [keys[i : i + chunk_size], config])
+            for i in range(0, len(keys), chunk_size)
+        ]
+        batch_results = self.send_batch(requests)
+        accounts: list[AccountInfo | None] = []
+        for entry in batch_results:
+            payload = entry if self.clean_response else unwrap_rpc_envelope(entry)
+            for acct in payload["value"]:
+                accounts.append(AccountInfo(acct) if acct is not None else None)
+        return accounts
+
+    def get_address_lookup_table(
+        self,
+        public_key: PublicKey | str,
+        commitment: Commitment | None = None,
+    ) -> AddressLookupTableAccount | None:
+        """Fetch and decode an on-chain Address Lookup Table account."""
+        from .versioned import AddressLookupTableAccount
+
+        config: dict[str, Any] = {"encoding": "base64"}
+        if commitment:
+            config.update(validate_commitment(commitment))
+        raw = self.build_and_send_request("getAccountInfo", [str(public_key), config])
+        payload = raw if self.clean_response else unwrap_rpc_envelope(raw)
+        value = payload.get("value")
+        if value is None:
+            return None
+        info = AccountInfo(value)
+        return AddressLookupTableAccount.from_account_data(
+            public_key, info.decoded_data
+        )
+
+    def get_nonce_account(
+        self,
+        public_key: PublicKey | str,
+        commitment: Commitment | None = None,
+    ) -> NonceAccount | None:
+        """Fetch and decode an on-chain durable nonce account."""
+        from .core.instructions import NonceAccount
+
+        config: dict[str, Any] = {"encoding": "base64"}
+        if commitment:
+            config.update(validate_commitment(commitment))
+        raw = self.build_and_send_request("getAccountInfo", [str(public_key), config])
+        payload = raw if self.clean_response else unwrap_rpc_envelope(raw)
+        value = payload.get("value")
+        if value is None:
+            return None
+        info = AccountInfo(value)
+        return NonceAccount.from_account_data(info.decoded_data)
+
+    def get_token_mint(
+        self,
+        public_key: PublicKey | str,
+        commitment: Commitment | None = None,
+    ) -> TokenMint | None:
+        """Fetch and decode an SPL Token or Token-2022 mint account."""
+        from .token import parse_mint
+
+        config: dict[str, Any] = {"encoding": "base64"}
+        if commitment:
+            config.update(validate_commitment(commitment))
+        raw = self.build_and_send_request("getAccountInfo", [str(public_key), config])
+        payload = raw if self.clean_response else unwrap_rpc_envelope(raw)
+        value = payload.get("value")
+        if value is None:
+            return None
+        info = AccountInfo(value)
+        return parse_mint(info.decoded_data, program_id=info.owner)
+
+    def get_token_account(
+        self,
+        public_key: PublicKey | str,
+        commitment: Commitment | None = None,
+    ) -> TokenAccount | None:
+        """Fetch and decode an SPL Token or Token-2022 token account."""
+        from .token import parse_token_account
+
+        config: dict[str, Any] = {"encoding": "base64"}
+        if commitment:
+            config.update(validate_commitment(commitment))
+        raw = self.build_and_send_request("getAccountInfo", [str(public_key), config])
+        payload = raw if self.clean_response else unwrap_rpc_envelope(raw)
+        value = payload.get("value")
+        if value is None:
+            return None
+        info = AccountInfo(value)
+        return parse_token_account(info.decoded_data, program_id=info.owner)
+
+    def estimate_compute_units(
+        self,
+        transaction: Transaction | VersionedTransaction,
+        *,
+        margin: float = 1.1,
+        commitment: Commitment | None = None,
+    ) -> int:
+        """Simulate a transaction and return recommended compute units with safety margin."""
+        if margin < 1.0:
+            raise ValueError("margin must be >= 1.0")
+        sim = self.simulate_transaction(
+            transaction,
+            sig_verify=False,
+            replace_recent_blockhash=True,
+            commitment=commitment,
+        )
+        value = sim if self.clean_response else unwrap_rpc_envelope(sim)["value"]
+        if value.get("err") is not None:
+            raise RPCRequestError(
+                "Simulation failed while estimating compute units",
+                data=value,
+            )
+        units = value.get("unitsConsumed")
+        if units is None:
+            raise RPCRequestError(
+                "Simulation response did not report unitsConsumed",
+                data=value,
+            )
+        return max(1, int(math.ceil(units * margin)))
+
+    def estimate_priority_fee(
+        self,
+        accounts: Sequence[PublicKey | str] | None = None,
+        *,
+        percentile: int = 75,
+        min_fee: int = 0,
+    ) -> int:
+        """Estimate a priority fee (micro-lamports per CU) from recent cluster samples."""
+        if not 0 <= percentile <= 100:
+            raise ValueError("percentile must be between 0 and 100")
+        raw = self.get_recent_prioritization_fees(
+            list(accounts) if accounts is not None else None
+        )
+        entries = raw if self.clean_response else unwrap_rpc_envelope(raw)
+        fees = sorted(
+            entry["prioritizationFee"]
+            for entry in entries
+            if isinstance(entry, dict) and "prioritizationFee" in entry
+        )
+        if not fees:
+            return min_fee
+        idx = min(len(fees) - 1, int(round((percentile / 100.0) * (len(fees) - 1))))
+        return max(min_fee, int(fees[idx]))

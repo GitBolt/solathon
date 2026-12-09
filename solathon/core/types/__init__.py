@@ -94,6 +94,8 @@ class RPCError:
     Convert RPC Error JSON to Class
     """
 
+    __slots__ = ("raw", "code", "status_code", "message", "data")
+
     def __init__(self, error: RPCErrorType):
         self.raw = error
         self.code = error["code"]
@@ -135,6 +137,8 @@ class PubKeyIdentity:
     Convert PubKey Identity JSON to Class
     """
 
+    __slots__ = ("raw", "identity")
+
     def __init__(self, response: PubKeyIdentityType) -> None:
         self.raw = response
         self.identity = response["identity"]
@@ -153,6 +157,8 @@ class LargestAccounts:
     """
     Convert Largest Accounts JSON to Class
     """
+
+    __slots__ = ("raw", "lamports", "address")
 
     def __init__(self, response: LargestAccountsType) -> None:
         self.raw = response
@@ -176,6 +182,15 @@ class RecentPerformanceSamples:
     """
     Convert Recent Performance Samples JSON to Class
     """
+
+    __slots__ = (
+        "raw",
+        "slot",
+        "num_slots",
+        "num_transactions",
+        "sample_period_secs",
+        "num_non_vote_transactions",
+    )
 
     def __init__(self, response: RecentPerformanceSamplesType) -> None:
         self.raw = response
@@ -204,6 +219,16 @@ class TransactionSignature:
     Convert Transaction Signature JSON to Class
     """
 
+    __slots__ = (
+        "raw",
+        "signature",
+        "err",
+        "slot",
+        "memo",
+        "block_time",
+        "confirmation_status",
+    )
+
     def __init__(self, response: TransactionSignatureType) -> None:
         self.raw = response
         self.signature = response["signature"]
@@ -230,6 +255,8 @@ class SignatureStatus:
     Convert Signature Status JSON to Class
     """
 
+    __slots__ = ("raw", "slot", "confirmations", "err", "confirmation_status")
+
     def __init__(self, response: SignatureStatusType) -> None:
         self.raw = response
         self.slot = response["slot"]
@@ -253,6 +280,15 @@ class Supply:
     """
     Convert Supply JSON to Class
     """
+
+    __slots__ = (
+        "raw",
+        "context",
+        "total",
+        "circulating",
+        "non_circulating",
+        "non_circulating_accounts",
+    )
 
     def __init__(self, response: SupplyType) -> None:
         self.raw = response
