@@ -5,7 +5,7 @@
 <h1 align="center">Solathon</h1>
 
 <p align="center">
-  <strong>The fastest 100% pure-Python Solana SDK</strong> — zero Rust/solders bindings, HTTP/2 JSON-RPC, multiplexed WebSocket PubSub, v0/v1 transactions, complete SPL Token &amp; Token-2022 extensions, ALT, Stake, Borsh, and Solana Pay.
+  <strong>A fast, 100% pure-Python Solana SDK</strong> with zero Rust/solders bindings, HTTP/2 JSON-RPC, multiplexed WebSocket PubSub, v0/v1 transactions, complete SPL Token &amp; Token-2022 extensions, ALT, Stake, Borsh, and Solana Pay.
 </p>
 
 <p align="center">
@@ -17,9 +17,9 @@
 
 ## Why Solathon 3?
 
-- **100% Pure Python — Zero Rust / `solders` Dependency**: Universal `py3-none-any` wheels with only 3 core dependencies (`httpx`, `pynacl`, `websockets`). No Rust toolchain or multi-megabyte platform-specific binaries.
+- **100% Pure Python (No Rust or `solders` Dependency)**: Universal `py3-none-any` wheels with only 3 core dependencies (`httpx`, `pynacl`, `websockets`). No Rust toolchain or multi-megabyte platform-specific binaries.
 - **Blazing Pure-Python Performance**: Built from scratch with `__slots__` across all core primitives and response models, a 2.4× faster Base58 lookup-table engine, a binary Jacobi symbol Ed25519 curve check (~35 µs, 100% `curve25519-dalek` exact), cursor-based `shortvec` decoding, and zero Base58 roundtrips on compiled instructions.
-- **Multiplexed WebSocket PubSub**: Stream `slotSubscribe`, `accountSubscribe`, `logsSubscribe`, `programSubscribe`, `signatureSubscribe`, `blockSubscribe`, `rootSubscribe`, `slotsUpdatesSubscribe`, and `voteSubscribe` concurrently over a single shared socket — plus instant `confirm_signature()`.
+- **Multiplexed WebSocket PubSub**: Stream `slotSubscribe`, `accountSubscribe`, `logsSubscribe`, `programSubscribe`, `signatureSubscribe`, `blockSubscribe`, `rootSubscribe`, `slotsUpdatesSubscribe`, and `voteSubscribe` concurrently over a single shared socket, plus instant `confirm_signature()`.
 - **Complete Modern Transactions**: Legacy, v0 with full Address Lookup Table (ALT) lifecycle (`create_lookup_table`, `extend_lookup_table`, `freeze_lookup_table`, `deactivate_lookup_table`, `close_lookup_table`), Durable Nonces (`create_nonce_account`, `NonceAccount`, `NonceInformation`), and experimental SIMD-0385 v1 (`MessageV1`, `TransactionConfig`).
 - **Complete SPL Token & Token-2022 Extensions**: Program-aware ATAs, minting, burning, freezing, multisig, TransferFee (`calculate_transfer_fee`, `transfer_checked_with_fee`, harvest/withdraw), `MetadataPointer` + native `TokenMetadata`, `MemoTransfer`, `Pausable`, `PermanentDelegate`, `InterestBearing`, `NonTransferable`, `CpiGuard`, `TransferHook`, plus structured & opaque TLV decoders.
 - **Developer Ergonomics**: Matching `Client` and `AsyncClient`, HTTP/2 & automatic retry/backoff, `estimate_compute_units()`, `estimate_priority_fee()`, `get_multiple_accounts_batched()`, `BorshWriter`/`BorshReader`, Anchor 8-byte discriminators, Native Stake Program, and full Solana Pay support.

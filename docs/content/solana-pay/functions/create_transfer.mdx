@@ -57,7 +57,7 @@ recent blockhash, places an optional memo immediately before the transfer, and
 places reference keys on the final transfer instruction.
 
 For a classic SPL Token or Token-2022 payment, include `"spl_token": mint` in
-`fields`. The recipient is the wallet owner from the Solana Pay URL—not an ATA.
+`fields`. The recipient is the wallet owner from the Solana Pay URL, not an ATA.
 Solathon derives both associated token accounts, validates their mint, owner,
 state, and balance, and builds a checked transfer. Both ATAs must already exist.
 

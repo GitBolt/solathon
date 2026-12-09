@@ -1,13 +1,3 @@
-:root {
-  --solathon-purple: #9945ff;
-  --solathon-emerald: #14f195;
-  --solathon-cyan: #00c2ff;
-  --solathon-accent: #7c3aed;
-  --solathon-border: rgba(128, 128, 150, 0.22);
-  --solathon-surface: rgba(128, 128, 150, 0.06);
-  --solathon-surface-hover: rgba(153, 69, 255, 0.08);
-}
-
 * {
   box-sizing: border-box;
 }
@@ -18,152 +8,35 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* Navbar Brand */
 .solathon-logo {
   align-items: center;
   display: inline-flex;
-  gap: 0.625rem;
-  font-size: 1.05rem;
-  letter-spacing: -0.025em;
-}
-
-.solathon-version-pill {
-  background: linear-gradient(135deg, rgba(153, 69, 255, 0.16), rgba(20, 241, 149, 0.16));
-  border: 1px solid rgba(153, 69, 255, 0.35);
-  border-radius: 9999px;
-  color: inherit;
-  font-size: 0.72rem;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  padding: 0.125rem 0.55rem;
-}
-
-/* Hero Section */
-.solathon-hero {
-  position: relative;
-  padding: 2rem 0 1.5rem;
-  margin-bottom: 1.5rem;
-}
-
-.solathon-badge-row {
-  display: flex;
-  flex-wrap: wrap;
   gap: 0.5rem;
-  margin-bottom: 1.1rem;
+  font-size: 0.98rem;
+  letter-spacing: -0.02em;
 }
 
-.solathon-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.375rem;
-  padding: 0.25rem 0.75rem;
-  border-radius: 9999px;
-  font-size: 0.8rem;
-  font-weight: 600;
-  border: 1px solid var(--solathon-border);
-  background: var(--solathon-surface);
+.solathon-hero {
+  padding: 1.5rem 0 0.75rem;
 }
 
-.solathon-badge-accent {
-  border-color: rgba(20, 241, 149, 0.45);
-  background: linear-gradient(135deg, rgba(153, 69, 255, 0.14), rgba(20, 241, 149, 0.14));
-}
-
-.solathon-wordmark {
-  background: linear-gradient(120deg, #9945ff 0%, #00c2ff 52%, #14f195 100%);
-  background-clip: text;
-  -webkit-background-clip: text;
-  color: transparent;
-  font-size: clamp(2.6rem, 7vw, 4.75rem);
-  font-weight: 800;
-  letter-spacing: -0.05em;
-  line-height: 1.05;
-  margin: 0 0 0.85rem;
+.solathon-title {
+  color: inherit;
+  font-size: clamp(2rem, 4.5vw, 3rem);
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
+  margin: 0 0 0.75rem;
 }
 
 .solathon-intro {
-  color: color-mix(in srgb, currentColor 76%, transparent);
-  font-size: clamp(1.05rem, 2vw, 1.25rem);
-  line-height: 1.7;
-  max-width: 48rem;
-  margin: 0 0 1.5rem;
+  color: color-mix(in srgb, currentColor 65%, transparent);
+  font-size: 1.05rem;
+  line-height: 1.65;
+  max-width: 42rem;
+  margin: 0 0 1.25rem;
 }
 
-/* Benchmark Metrics Bar */
-.solathon-metrics {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-  gap: 0.85rem;
-  margin: 1.75rem 0 2rem;
-}
-
-.solathon-stat {
-  border: 1px solid var(--solathon-border);
-  border-radius: 0.85rem;
-  background: var(--solathon-surface);
-  padding: 1rem 1.15rem;
-  transition: border-color 160ms ease, transform 160ms ease;
-}
-
-.solathon-stat:hover {
-  border-color: rgba(153, 69, 255, 0.45);
-  transform: translateY(-1px);
-}
-
-.solathon-stat-value {
-  background: linear-gradient(120deg, #9945ff, #00c2ff, #14f195);
-  background-clip: text;
-  -webkit-background-clip: text;
-  color: transparent;
-  font-size: 1.5rem;
-  font-weight: 800;
-  letter-spacing: -0.03em;
-  line-height: 1.2;
-}
-
-.solathon-stat-label {
-  color: color-mix(in srgb, currentColor 68%, transparent);
-  font-size: 0.82rem;
-  margin-top: 0.25rem;
-}
-
-/* Feature Cards Grid */
-.solathon-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 1rem;
-  margin: 1.5rem 0 2.25rem;
-}
-
-.solathon-card {
-  border: 1px solid var(--solathon-border);
-  border-radius: 0.9rem;
-  background: var(--solathon-surface);
-  padding: 1.2rem 1.25rem;
-  transition: border-color 160ms ease, background-color 160ms ease, transform 160ms ease;
-}
-
-.solathon-card:hover {
-  border-color: rgba(153, 69, 255, 0.48);
-  background: var(--solathon-surface-hover);
-  transform: translateY(-2px);
-}
-
-.solathon-card h3 {
-  font-size: 1rem;
-  font-weight: 700;
-  letter-spacing: -0.015em;
-  margin: 0 0 0.45rem;
-}
-
-.solathon-card p {
-  color: color-mix(in srgb, currentColor 74%, transparent);
-  font-size: 0.9rem;
-  line-height: 1.58;
-  margin: 0;
-}
-
-/* Footer */
 .solathon-footer {
   display: flex;
   flex-wrap: wrap;
@@ -171,7 +44,8 @@ body {
   justify-content: space-between;
   gap: 0.75rem;
   width: 100%;
-  font-size: 0.875rem;
+  font-size: 0.85rem;
+  color: color-mix(in srgb, currentColor 60%, transparent);
 }
 
 .solathon-footer-links {
@@ -182,18 +56,9 @@ body {
 
 .solathon-footer-links a {
   color: inherit;
-  opacity: 0.78;
   text-decoration: none;
-  transition: opacity 150ms ease;
 }
 
 .solathon-footer-links a:hover {
-  opacity: 1;
   text-decoration: underline;
-}
-
-/* Table Polish */
-article table {
-  border-radius: 0.65rem;
-  overflow: hidden;
 }

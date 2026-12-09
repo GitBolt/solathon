@@ -1,7 +1,7 @@
 """Pure-Python Ed25519 curve validation and Solana Program Derived Address (PDA) math.
 
 Matches ``curve25519-dalek``'s ``CompressedEdwardsY::decompress`` semantics
-100% identically using the binary Jacobi symbol (~35 us/call in pure Python —
+100% identically using the binary Jacobi symbol (~35 us/call in pure Python,
 more than 5x faster than modular exponentiation).
 """
 

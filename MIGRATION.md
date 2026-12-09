@@ -89,7 +89,7 @@ transaction = client.get_transaction(
 
 As of September 2026, v1 is not active on public clusters. The gate above prepares a reader; it does not make v1 safe to submit before cluster activation.
 
-After activation, an unprepared `getTransaction` call—or an entire `getBlock` result containing one v1 transaction—can fail with RPC error `-32015`. Prefer `encoding="base64"` when your application decodes v1 wire bytes, particularly above the legacy 1,232-byte limit.
+After activation, an unprepared `getTransaction` call (or an entire `getBlock` result containing one v1 transaction) can fail with RPC error `-32015`. Prefer `encoding="base64"` when your application decodes v1 wire bytes, particularly above the legacy 1,232-byte limit.
 
 ## Legacy and versioned transactions
 
@@ -139,7 +139,7 @@ signature = client.send_and_confirm_transaction(
 )
 ```
 
-When the transaction has no blockhash, `send_and_confirm_transaction()` fetches the blockhash and its validity height together. When it already has a blockhash—including v0 transactions—pass the matching height:
+When the transaction has no blockhash, `send_and_confirm_transaction()` fetches the blockhash and its validity height together. When it already has a blockhash (including v0 transactions), pass the matching height:
 
 ```python
 signature = client.send_and_confirm_transaction(

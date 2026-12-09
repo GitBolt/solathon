@@ -1,25 +1,20 @@
 ---
-title: Solathon — High-Performance Pure-Python Solana SDK
-description: Build fast, type-safe Solana applications in 100% pure Python with HTTP/2 JSON-RPC, multiplexed WebSockets, Versioned Transactions (v0 & v1), full Token-2022 Extensions, Address Lookup Tables, Stake, Borsh, and Solana Pay.
+title: Solathon
+description: A fast, pure-Python Solana SDK with HTTP/2 JSON-RPC, multiplexed WebSocket PubSub, v0 and v1 transactions, SPL Token and Token-2022 extensions, Address Lookup Tables, Stake, Borsh, and Solana Pay.
 ---
 
-import { Callout } from 'nextra/components'
 import { Code } from '../components/Code'
 
 <div className="solathon-hero">
-  <div className="solathon-badge-row">
-    <span className="solathon-badge solathon-badge-accent">v3.0 • 100% Pure Python</span>
-    <span className="solathon-badge">Zero Rust / solders Dependency</span>
-    <span className="solathon-badge">Python 3.11 – 3.14</span>
-    <span className="solathon-badge">Agave Ready</span>
-  </div>
-  <h1 className="solathon-wordmark">Solathon</h1>
+  <h1 className="solathon-title">Solathon</h1>
   <p className="solathon-intro">
-    The fastest pure-Python Solana SDK — engineered from the ground up for low
-    latency, tiny universal wheels, matching sync/async RPC clients, multiplexed
-    WebSocket PubSub, v0/v1 transactions, and complete Token-2022 support.
+    A fast, pure-Python Solana SDK for Python 3.11+. Zero Rust bindings, matching
+    synchronous and asynchronous HTTP RPC clients, multiplexed WebSocket PubSub,
+    v0 and v1 transactions, and complete SPL Token and Token-2022 support.
   </p>
 </div>
+
+## Installation
 
 <Code>
 ```bash
@@ -27,7 +22,7 @@ pip install solathon
 ```
 </Code>
 
-Optional extras for HTTP/2 multiplexing and Solana Pay QR codes:
+Optional extras for HTTP/2 multiplexing and Solana Pay QR rendering:
 
 <Code>
 ```bash
@@ -35,76 +30,15 @@ pip install "solathon[http2,qr]"
 ```
 </Code>
 
-<div className="solathon-metrics">
-  <div className="solathon-stat">
-    <div className="solathon-stat-value">4.5M+ ops/s</div>
-    <div className="solathon-stat-label">PublicKey construction (0.22 µs)</div>
-  </div>
-  <div className="solathon-stat">
-    <div className="solathon-stat-value">75,600 tx/s</div>
-    <div className="solathon-stat-label">v0 ALT wire deserialization (13.2 µs)</div>
-  </div>
-  <div className="solathon-stat">
-    <div className="solathon-stat-value">25,700 PDA/s</div>
-    <div className="solathon-stat-label">Pure-Python Ed25519 Jacobi curve check</div>
-  </div>
-  <div className="solathon-stat">
-    <div className="solathon-stat-value">7.2× faster</div>
-    <div className="solathon-stat-label">Legacy TX build + sign + serialize vs v2</div>
-  </div>
-</div>
+## Overview
 
-## Why Solathon 3?
+- **Pure Python**: Universal `py3-none-any` wheels with no Rust toolchain or `solders` dependency.
+- **Sync, async, and WebSockets**: Matching `Client` and `AsyncClient` HTTP interfaces with pooling, batching, and retries, plus multiplexed `AsyncWebSocketClient` PubSub subscriptions.
+- **Transactions**: Legacy, v0 with full Address Lookup Table support, durable nonces, and forward-compatible SIMD-0385 v1.
+- **Tokens and programs**: Classic SPL Token, Token-2022 extensions (TransferFee, MetadataPointer, native TokenMetadata, MemoTransfer, Pausable, and more), Native Stake, Compute Budget, Memo, and Borsh/Anchor utilities.
+- **Solana Pay**: Spec-compliant URL encoding, parsing, transfer creation, transaction-request fetching, and on-chain validation.
 
-<div className="solathon-grid">
-  <div className="solathon-card">
-    <h3>100% Pure Python</h3>
-    <p>
-      Zero Rust toolchains or heavy <code>solders</code> wheels. Universal
-      <code>py3-none-any</code> installs anywhere Python 3.11+ runs, backed by
-      fast <code>__slots__</code> primitives and a 2.4× faster Base58 engine.
-    </p>
-  </div>
-  <div className="solathon-card">
-    <h3>Multiplexed WebSocket PubSub</h3>
-    <p>
-      Stream slots, logs, accounts, programs, blocks, and instant signature
-      confirmations concurrently over a single shared WebSocket connection.
-    </p>
-  </div>
-  <div className="solathon-card">
-    <h3>Legacy, v0 ALT &amp; v1 Ready</h3>
-    <p>
-      Full Address Lookup Table lifecycle (create, extend, freeze, deactivate,
-      close), canonical v0 compilation, and forward-compatible SIMD-0385 v1.
-    </p>
-  </div>
-  <div className="solathon-card">
-    <h3>Complete SPL &amp; Token-2022</h3>
-    <p>
-      Program-aware ATAs, minting, burning, TransferFee, MetadataPointer +
-      native TokenMetadata, MemoTransfer, Pausable, PermanentDelegate, and TLV
-      decoders.
-    </p>
-  </div>
-  <div className="solathon-card">
-    <h3>HTTP/2, Batching &amp; Retries</h3>
-    <p>
-      Tuned connection pooling, compact JSON, ordered JSON-RPC batching,
-      automatic 429/5xx backoff, plus compute-unit and priority-fee estimators.
-    </p>
-  </div>
-  <div className="solathon-card">
-    <h3>Borsh, Anchor &amp; Solana Pay</h3>
-    <p>
-      Zero-dependency <code>BorshWriter</code>/<code>BorshReader</code>, Anchor
-      8-byte discriminators, Native Stake Program, Durable Nonces, and full
-      Solana Pay spec support.
-    </p>
-  </div>
-</div>
-
-## Quickstart: Query Devnet
+## Query an account
 
 <Code>
 ```python
@@ -120,7 +54,7 @@ print(f"Balance: {balance} lamports | Priority fee: {fee} micro-lamports/CU")
 ```
 </Code>
 
-## Quickstart: Send and confirm with priority fees
+## Send and confirm a transfer
 
 <Code>
 ```python
@@ -155,7 +89,7 @@ print("Confirmed:", signature)
 ```
 </Code>
 
-## Quickstart: Real-time WebSocket PubSub
+## Subscribe over WebSockets
 
 <Code>
 ```python
@@ -174,9 +108,3 @@ async def main() -> None:
 asyncio.run(main())
 ```
 </Code>
-
-<Callout type="info">
-  Solathon 3.0 removes the <code>solders</code> and <code>base58</code>
-  dependencies completely. Every primitive is tested live against both local
-  <code>solana-test-validator</code> (Agave) and public Solana Devnet.
-</Callout>

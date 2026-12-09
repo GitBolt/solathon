@@ -7,13 +7,13 @@ import './globals.css'
 
 const siteUrl = 'https://solathon.vercel.app'
 const description =
-  'Solathon 3 is the fastest pure-Python Solana SDK — zero Rust bindings, pooled HTTP/2 JSON-RPC, multiplexed WebSocket PubSub, v0/v1 transactions, Token-2022 extensions, ALT, Stake, Borsh, and Solana Pay.'
+  'A fast, pure-Python Solana SDK with HTTP/2 JSON-RPC, multiplexed WebSocket PubSub, v0 and v1 transactions, SPL Token and Token-2022 extensions, Address Lookup Tables, Stake, Borsh, and Solana Pay.'
 
 export const metadata = {
   metadataBase: new URL(siteUrl),
   title: {
-    default: 'Solathon — High-Performance Pure-Python Solana SDK',
-    template: '%s | Solathon Docs'
+    default: 'Solathon | Pure-Python Solana SDK',
+    template: '%s | Solathon'
   },
   description,
   applicationName: 'Solathon',
@@ -57,7 +57,7 @@ export const metadata = {
     apple: '/apple-touch-icon.png'
   },
   openGraph: {
-    title: 'Solathon — High-Performance Pure-Python Solana SDK',
+    title: 'Solathon | Pure-Python Solana SDK',
     description,
     url: siteUrl,
     images: [{ url: '/og.png', width: 1200, height: 630, alt: 'Solathon Pure-Python Solana SDK' }],
@@ -67,7 +67,7 @@ export const metadata = {
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Solathon — High-Performance Pure-Python Solana SDK',
+    title: 'Solathon | Pure-Python Solana SDK',
     description,
     images: ['/og.png']
   }
@@ -93,9 +93,8 @@ const navbar = (
   <Navbar
     logo={
       <span className="solathon-logo">
-        <Image src="/solathon.svg" alt="Solathon logo" width={28} height={28} priority />
+        <Image src="/solathon.svg" alt="Solathon" width={24} height={24} priority />
         <strong>Solathon</strong>
-        <span className="solathon-version-pill">v3.0</span>
       </span>
     }
     projectLink="https://github.com/GitBolt/solathon"
@@ -105,7 +104,7 @@ const navbar = (
 const footer = (
   <Footer>
     <div className="solathon-footer">
-      <span>MIT {new Date().getFullYear()} © Solathon — Pure-Python Solana SDK.</span>
+      <span>MIT {new Date().getFullYear()} © Solathon</span>
       <div className="solathon-footer-links">
         <a href="https://pypi.org/project/solathon/" target="_blank" rel="noreferrer">
           PyPI
@@ -127,7 +126,7 @@ const footer = (
 export default async function RootLayout({ children }) {
   return (
     <html lang="en" dir="ltr" suppressHydrationWarning>
-      <Head backgroundColor={{ light: '#ffffff', dark: '#09090b' }}>
+      <Head backgroundColor={{ light: '#ffffff', dark: '#0a0a0a' }}>
         <script
           type="application/ld+json"
           dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
