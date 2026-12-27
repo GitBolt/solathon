@@ -175,7 +175,7 @@ class RecentPerformanceSamplesType(TypedDict):
     numSlots: int
     numTransactions: int
     samplePeriodSecs: int
-    numNonVoteTransactions: int
+    numNonVoteTransactions: NotRequired[int | None]
 
 
 class RecentPerformanceSamples:
@@ -198,7 +198,7 @@ class RecentPerformanceSamples:
         self.num_slots = response["numSlots"]
         self.num_transactions = response["numTransactions"]
         self.sample_period_secs = response["samplePeriodSecs"]
-        self.num_non_vote_transactions = response["numNonVoteTransactions"]
+        self.num_non_vote_transactions = response.get("numNonVoteTransactions")
 
 
 class TransactionSignatureType(TypedDict):
@@ -296,4 +296,4 @@ class Supply:
         self.total = response["total"]
         self.circulating = response["circulating"]
         self.non_circulating = response["nonCirculating"]
-        self.non_circulating_accounts = response["nonCirculatingAccounts"]
+        self.non_circulating_accounts = response.get("nonCirculatingAccounts") or []

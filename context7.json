@@ -1,0 +1,16 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "Solathon",
+  "description": "Python SDK for Solana: sync and async RPC clients, one-call transfers, SPL Token and Token-2022, Anchor IDL client, WebSockets, Solana Pay, x402, and tools for AI agents. No Rust toolchain needed.",
+  "folders": ["docs/content", "example", "solathon/.agents/skills"],
+  "excludeFolders": ["docs/node_modules", "docs/.next", "docs/public", "tests", "dist"],
+  "rules": [
+    "The address type is PublicKey, not Pubkey. Functions that take an address also accept a base58 string.",
+    "Pass amounts as exactly one keyword: sol= (decimal SOL as a string) or lamports= (integer). For tokens use amount= (whole tokens) or base_units= (raw integer).",
+    "Use client.transfer_sol, client.transfer_token and client.send_instructions instead of writing a blockhash, sign, send and poll loop by hand.",
+    "A keypair's address is keypair.public_key. Load keys with Keypair.from_env, Keypair.from_file or Keypair.from_mnemonic.",
+    "On TransactionOutcomeUnknownError, check error.signature with get_signature_statuses before sending again. Do not blindly retry a payment.",
+    "AsyncClient has the same methods as Client; use async with and await.",
+    "Import SPL Token and Token-2022 builders from solathon.token, system instructions from solathon.core.instructions, and the Anchor client from solathon.anchor."
+  ]
+}

@@ -1,0 +1,200 @@
+---
+title: x402 payments
+description: Pay for HTTP APIs that answer 402 Payment Required with USDC on Solana, or charge for your own API, using the x402 exact scheme.
+---
+
+import { Callout } from 'nextra/components'
+import { Code } from '../components/Code'
+
+# x402 payments
+
+x402 is a protocol for paying over HTTP. A server answers
+`402 Payment Required` with a price. The client signs a payment and sends the
+request again. A service called a facilitator checks the payment, pays the
+network fee and submits it.
+
+The payer needs the token, usually USDC, but no SOL.
+
+## What is supported
+
+- The `exact` scheme, in x402 v2 (`PAYMENT-*` headers) and v1 (`X-PAYMENT`
+  header).
+- SPL Token and Token-2022 mints on Solana clusters.
+- One `TransferChecked` per payment, signed by the payer.
+
+Everything ambiguous is refused with `X402Error` before a signature exists:
+
+- other schemes and other chains
+- an RPC client connected to another cluster than the offer
+- an amount above your `max_amount`
+- `extra.splits` and `extra.ataCreationRequired`
+- `extra` fields that Solathon does not know
+- Token-2022 mints with transfer fees, transfer hooks, non-transferable status, or unsupported extensions
+- duplicate JSON keys, non-finite numbers (`NaN`, `Infinity`), and oversized headers or bodies
+
+## Pay for a request
+
+<Code>
+```python
+import httpx
+
+from solathon import Client, Keypair
+from solathon.x402 import X402Error, decode_payment_response, pay_and_fetch
+
+payer = Keypair.from_file("~/.config/solana/id.json")
+
+with Client("https://api.devnet.solana.com") as client, httpx.Client() as http:
+    try:
+        response = pay_and_fetch(
+            http,
+            "GET",
+            "https://api.example.com/weather",
+            client=client,
+            payer=payer,
+            max_amount=10_000,    # base units: at most 0.01 USDC
+        )
+    except X402Error as error:
+        print("Refused, nothing was paid:", error.reason, error)
+    else:
+        print(response.status_code, response.json())
+        if "PAYMENT-RESPONSE" in response.headers:
+            print("Receipt:", decode_payment_response(response).transaction)
+```
+</Code>
+
+`pay_and_fetch` sends the request. If the answer is 402, it pays once and sends
+the request again. If the resource is free, you get the first response. Extra
+keyword arguments, such as `json=` or `headers=`, go to `httpx`.
+
+- At most one payment is made per call. If the paid request is answered with
+  another 402, that response is returned as it is.
+- `max_amount` is required, in base units of the token.
+- Only USDC is accepted unless you pass `asset=`. A limit in base units says
+  nothing about the value of an unknown token.
+- The cluster comes from your RPC client. Offers for other clusters are refused.
+- The URL must be HTTPS or a loopback address. Redirects are not followed.
+
+<Callout type="warning">
+  If the paid request fails with an `httpx` transport error, the payment may
+  still settle. Whoever received it can collect it for about 90 seconds. Check
+  the chain before you pay again.
+</Callout>
+
+A receipt is a statement by the server, not a proof. To be certain, look up its
+`transaction` with `client.get_transaction`.
+
+`pay_and_fetch_async` is the same for `httpx.AsyncClient` and `AsyncClient`.
+
+### Step by step
+
+Use the separate functions to see the price before you pay:
+
+<Code>
+```python
+from solathon.x402 import create_payment, parse_payment_required, select_requirements
+
+url = "https://api.example.com/weather"
+
+with Client("https://api.devnet.solana.com") as client, httpx.Client() as http:
+    response = http.get(url)
+    if response.status_code == 402:
+        required = parse_payment_required(response)
+        offer = select_requirements(required, max_amount=10_000)
+        print("Price:", offer.amount, "of", offer.asset, "to", offer.pay_to)
+
+        payment = create_payment(client, payer, offer, max_amount=10_000)
+        response = http.get(url, headers={payment.header_name: payment.header_value})
+```
+</Code>
+
+`create_payment` signs, but sends nothing to the server. Treat the result like
+money: whoever holds it can collect the payment until it expires.
+
+## Charge for your API
+
+You need a wallet that already has a token account for the mint, and a
+facilitator. Ask the facilitator for its fee payer, then build the offer:
+
+<Code>
+```python
+from solathon.x402 import SOLANA_DEVNET, FacilitatorClient, build_payment_required
+
+facilitator = FacilitatorClient("https://x402.org/facilitator")
+
+kind = next(
+    kind
+    for kind in facilitator.supported()["kinds"]
+    if kind["network"] == SOLANA_DEVNET
+    and kind["scheme"] == "exact"
+    and kind["x402Version"] == 2
+)
+
+required = build_payment_required(
+    url="https://api.example.com/weather",
+    amount=10_000,    # 0.01 USDC
+    pay_to="B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai",
+    fee_payer=kind["extra"]["feePayer"],
+    transaction_versions=kind["extra"].get("transactionVersions"),
+    network=SOLANA_DEVNET,
+    description="Weather report",
+)
+```
+</Code>
+
+Then handle a request. This function is not tied to a web framework. It takes
+the request headers and returns a status, headers and a JSON body:
+
+<Code>
+```python
+from solathon.x402 import PaymentPayload, X402Error, verify_payment_transaction
+
+
+def weather(request_headers) -> tuple[int, dict, dict]:
+    offer = required.accepts[0]    # your own offer, never the client's copy
+    try:
+        payment = PaymentPayload.from_headers(request_headers)
+        # For Token-2022 mints, pass mint=client.get_token_mint(offer.asset, commitment="confirmed")
+        verify_payment_transaction(payment, offer)
+    except X402Error:
+        return 402, required.headers, required.body
+
+    if not facilitator.verify(payment, offer).is_valid:
+        return 402, required.headers, required.body
+
+    settlement = facilitator.settle(payment, offer)    # moves funds
+    if not settlement.success:
+        return 402, required.headers, required.body
+
+    return 200, {"PAYMENT-RESPONSE": settlement.header_value}, {"weather": "sunny"}
+```
+</Code>
+
+`verify_payment_transaction` is an offline check. It confirms the payer's
+signature, the mint, the recipient, writable source and destination accounts,
+the amount, `extra.decimals` (when present) and the memo, and that the
+facilitator's fee payer is used for nothing else. For Token-2022 mints, pass
+`mint=` (a parsed `TokenMint` fetched from the chain) so Solathon can verify
+the mint's initialization, token program, decimals, and that no transfer-fee or
+other unsupported extension is enabled; omitting `mint=` on a Token-2022 payment
+raises `X402Error` (when `mint=` is passed for classic SPL Token, those checks
+still run). It cannot see account balances, so the facilitator checks those.
+
+`settle` is never retried automatically. When the facilitator reports
+`success=True`, Solathon verifies that `transaction` is a non-zero Solana
+signature, that `network` matches the offer, and that `amount` (if returned)
+matches `offer.amount`. After a timeout, or when
+`settlement.error_reason` is `"settlement_pending"`, the payment may have landed.
+Look up `settlement.transaction` before you ask the client to pay again.
+
+To give each order its own reference, build the offer with
+`memo="order-1042"`. The memo is written on chain and is checked with the
+payment.
+
+`AsyncFacilitatorClient` has the same methods for async servers.
+
+## Run your own facilitator
+
+`verify_payment_transaction` returns a `VerifiedPayment` with the decoded
+transaction, ready for the fee payer's signature. Solathon does not include a
+facilitator service. If you write one, it must also simulate the transaction
+before signing, and refuse a transaction it is already settling.

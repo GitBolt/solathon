@@ -7,7 +7,7 @@ import { Code } from '../components/Code'
 
 # Native Solana Programs
 
-Solathon 3 ships pure-Python instruction builders and account decoders for Solana's core native and standard programs.
+Solathon has instruction builders and account decoders for Solana's native and standard programs. Every builder returns an `Instruction`, or a list of them, that you can pass to [`client.send_instructions`](/helpers#send_instructions).
 
 ## Address Lookup Table (ALT) Program
 
@@ -39,14 +39,18 @@ with Client("https://api.devnet.solana.com") as client:
         new_addresses=[recipient_a, recipient_b],
         payer=payer.public_key,
     )
-    # Fetch decoded table once active
+    client.send_instructions([create_ix, extend_ix], [payer])
+
+    # Fetch the decoded table
     alt_account = client.get_address_lookup_table(alt_address, commitment="confirmed")
 ```
 </Code>
 
+New addresses in a table can be used from the next slot on.
+
 ## Native Stake Program
 
-Full staking lifecycle instructions under `solathon.programs`:
+Create and delegate a stake account:
 
 <Code>
 ```python
@@ -54,14 +58,8 @@ from solathon import Keypair
 from solathon.programs import (
     Authorized,
     Lockup,
-    StakeAuthorize,
-    authorize_stake,
     create_stake_account,
-    deactivate_stake,
     delegate_stake,
-    merge_stake,
-    split_stake,
-    withdraw_stake,
 )
 
 stake_kp = Keypair()
@@ -69,7 +67,7 @@ ixs = create_stake_account(
     from_pubkey=payer.public_key,
     stake_pubkey=stake_kp.public_key,
     authorized=Authorized(staker=payer.public_key, withdrawer=payer.public_key),
-    lamports=1_000_000_000,
+    lamports=3_000_000_000,
     lockup=Lockup(),
 )
 delegate_ix = delegate_stake(
@@ -77,8 +75,77 @@ delegate_ix = delegate_stake(
     authorized_staker=payer.public_key,
     vote_pubkey=validator_vote_account,
 )
+client.send_instructions([*ixs, delegate_ix], [payer, stake_kp])
 ```
 </Code>
+
+Read a stake account with `parse_stake_state`:
+
+<Code>
+```python
+from solathon.programs import parse_stake_state
+
+account = client.get_account_info(stake_kp.public_key, commitment="confirmed")
+state = parse_stake_state(account.decoded_data)
+
+print(state.state.name, state.meta.authorized.withdrawer)
+if state.delegation:
+    print(state.delegation.voter_pubkey, state.delegation.stake)
+    print(state.delegation.deactivation_epoch)   # None while staked
+```
+</Code>
+
+Split a stake account. The new account is created in the same transaction, so its keypair signs. Both parts must keep at least the cluster's minimum delegation, which `client.get_stake_minimum_delegation()` returns:
+
+<Code>
+```python
+from solathon.programs import STAKE_ACCOUNT_LENGTH, create_split_stake_account
+
+new_stake = Keypair()
+rent = client.get_minimum_balance_for_rent_exemption(STAKE_ACCOUNT_LENGTH)
+split_ixs = create_split_stake_account(
+    from_pubkey=payer.public_key,
+    stake_pubkey=stake_kp.public_key,
+    authorized_staker=payer.public_key,
+    split_stake_pubkey=new_stake.public_key,
+    lamports=1_000_000_000,
+    rent_exempt_reserve=rent,
+)
+client.send_instructions(split_ixs, [payer, new_stake])
+```
+</Code>
+
+All stake builders are in `solathon.programs`:
+
+| Task | Builders |
+| --- | --- |
+| Create | `create_stake_account`, `initialize_stake`, `create_stake_account_checked`, `initialize_stake_checked` |
+| Delegate and stop | `delegate_stake`, `deactivate_stake`, `deactivate_delinquent_stake` |
+| Split, merge, move | `create_split_stake_account`, `split_stake`, `merge_stake`, `move_stake`, `move_stake_lamports` |
+| Withdraw | `withdraw_stake` |
+| Change authority | `authorize_stake`, `authorize_stake_checked`, `authorize_stake_with_seed`, `authorize_stake_checked_with_seed` |
+| Lockup | `set_stake_lockup`, `set_stake_lockup_checked` |
+| Query | `get_stake_minimum_delegation` (simulate it and read `returnData`) |
+
+In the `_checked` variants the new authority must sign too, which guards against setting an address nobody controls. `split_stake` needs a destination account that already exists; `create_split_stake_account` creates it for you.
+
+## Send SOL to several recipients
+
+`transfer_many` returns one transfer instruction per recipient. They land together or not at all:
+
+<Code>
+```python
+from solathon.core.instructions import transfer_many
+
+ixs = transfer_many(
+    payer.public_key,
+    [(recipient_a, 1_000_000), (recipient_b, 2_000_000)],
+)
+client.send_instructions(ixs, [payer])
+```
+</Code>
+
+A legacy transaction holds about 20 transfers. Split longer lists.
 
 ## Durable Nonces
 
@@ -101,6 +168,8 @@ with Client("https://api.devnet.solana.com") as client:
         payer.public_key, nonce_kp.public_key, payer.public_key, rent
     )
 
+    client.send_instructions(create_ixs, [payer, nonce_kp])
+
     # Later, fetch and decode the on-chain nonce account
     nonce_state = client.get_nonce_account(nonce_kp.public_key, commitment="confirmed")
     tx = Transaction(
@@ -115,9 +184,25 @@ with Client("https://api.devnet.solana.com") as client:
 ```
 </Code>
 
+With `create_nonce_account_with_seed`, the nonce account has an address derived from a key you already hold, so it needs no keypair of its own:
+
+<Code>
+```python
+from solathon import SYSTEM_PROGRAM_ID, PublicKey
+from solathon.core.instructions import create_nonce_account_with_seed
+
+nonce_address = PublicKey.create_with_seed(payer.public_key, "nonce-1", SYSTEM_PROGRAM_ID)
+rent = client.get_minimum_balance_for_rent_exemption(80)
+ixs = create_nonce_account_with_seed(
+    payer.public_key, nonce_address, payer.public_key, "nonce-1", payer.public_key, rent
+)
+client.send_instructions(ixs, [payer])
+```
+</Code>
+
 ## Compute Budget & Priority Fees
 
-Pair `estimate_compute_units()` and `estimate_priority_fee()` with Compute Budget instructions:
+`client.send_instructions` does this for you. To do it by hand, pair `estimate_compute_units()` and `estimate_priority_fee()` with Compute Budget instructions:
 
 <Code>
 ```python

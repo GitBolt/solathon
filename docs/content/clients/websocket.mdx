@@ -1,6 +1,6 @@
 ---
 title: WebSocket PubSub Client
-description: Stream real-time Solana slots, account changes, logs, programs, blocks, and instant signature confirmations over a multiplexed pure-Python WebSocket connection.
+description: Stream real-time Solana slots, account changes, logs, programs, blocks, and instant signature confirmations over one multiplexed WebSocket connection.
 ---
 
 import { Callout } from 'nextra/components'
@@ -75,17 +75,58 @@ async with AsyncWebSocketClient("https://api.devnet.solana.com") as ws:
 | Method | Solana RPC Subscription | Description |
 | --- | --- | --- |
 | `account_subscribe(public_key, ...)` | `accountSubscribe` | Stream lamport & data updates for one account |
-| `block_subscribe(filter_, ...)` | `blockSubscribe` | Stream confirmed/finalized blocks (validator opt-in) |
-| `logs_subscribe(filter_, ...)` | `logsSubscribe` | Stream logs for `"all"`, `"allWithVotes"`, or a `PublicKey` |
+| `block_subscribe(filter_, ...)` | `blockSubscribe` | Stream confirmed/finalized blocks (validator opt-in). `max_supported_transaction_version` defaults to 1. |
+| `logs_subscribe(filter_, ...)` | `logsSubscribe` | Stream logs for `"all"` or a `PublicKey`. `"allWithVotes"` also works on validators before Agave 5.0, which removed it. |
 | `program_subscribe(program_id, ...)` | `programSubscribe` | Stream account updates owned by a program (supports filters) |
 | `root_subscribe()` | `rootSubscribe` | Stream validator root slot advances |
 | `signature_subscribe(signature, ...)` | `signatureSubscribe` | Stream status notifications for a transaction signature |
 | `slot_subscribe()` | `slotSubscribe` | Stream slot processing notifications |
 | `slots_updates_subscribe()` | `slotsUpdatesSubscribe` | Stream detailed slot lifecycle events |
-| `vote_subscribe()` | `voteSubscribe` | Stream gossip validator votes (validator opt-in) |
+| `vote_subscribe()` | `voteSubscribe` | Stream gossip validator votes (validator opt-in, removed in Agave 5.0) |
 
 <Callout type="tip">
   Every subscription object supports both `await sub.recv(timeout=...)` and
   `async for event in sub:`. Exiting the `async with` block automatically sends
   the matching `*Unsubscribe` RPC message.
 </Callout>
+
+## Dropped connections
+
+When the connection drops, every open subscription raises `RPCRequestError` from
+`recv()` and from `async for`. Subscriptions are not restored automatically.
+Subscribe again on the same client, which reconnects:
+
+<Code>
+```python
+import asyncio
+from solathon import AsyncWebSocketClient, RPCRequestError
+
+
+async def follow_slots() -> None:
+    async with AsyncWebSocketClient("https://api.devnet.solana.com") as ws:
+        while True:
+            try:
+                async with await ws.slot_subscribe() as slots:
+                    async for event in slots:
+                        print(event["slot"])
+            except (RPCRequestError, OSError) as error:
+                print("Disconnected:", error)
+                await asyncio.sleep(1)
+```
+</Code>
+
+Notifications sent while you were disconnected are lost. If you must not miss
+any, read the current state over HTTP after subscribing again.
+
+## Slow readers
+
+By default a subscription keeps every notification until you read it. Pass
+`max_queue_size` to limit the memory used:
+
+<Code>
+```python
+ws = AsyncWebSocketClient("https://api.devnet.solana.com", max_queue_size=1_000)
+```
+</Code>
+
+When the queue is full, the oldest notifications are dropped.

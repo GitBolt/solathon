@@ -1,0 +1,238 @@
+---
+title: AI Agents & MCP
+description: Give an LLM agent Solana tools with Solathon. SolanaToolkit provides tool definitions for function calling with spending limits, solathon-mcp is a Model Context Protocol server, and the docs are published as llms.txt and Markdown.
+---
+
+import { Callout } from 'nextra/components'
+import { Code } from '../components/Code'
+
+# AI Agents & MCP
+
+Solathon has three things for AI agents:
+
+1. **`SolanaToolkit`**: tool definitions and an executor for function calling, for any model API.
+2. **`solathon-mcp`**: the same tools as a Model Context Protocol server.
+3. **Docs for models**: `llms.txt`, a Markdown copy of every page, and a usage guide inside the package.
+
+## SolanaToolkit
+
+`SolanaToolkit` wraps a `Client`. It gives you tool definitions to pass to a model and runs the tool calls the model makes.
+
+<Code>
+```python
+from solathon import Client
+from solathon.agent import SolanaToolkit
+
+toolkit = SolanaToolkit(Client("https://api.mainnet-beta.solana.com"))
+
+tools = toolkit.anthropic_tools()   # for the Anthropic Messages API
+tools = toolkit.openai_tools()      # for OpenAI-style function calling
+
+# When the model asks for a tool:
+result = toolkit.run("get_sol_balance", {"address": "B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai"})
+# '{"address": "B3Bh...", "sol": "1.500000000", "lamports": 1500000000}'
+```
+</Code>
+
+`run` always returns a JSON string. A failure comes back as `{"error": "..."}` so the model can read it and correct itself. `call` returns the Python value and raises `ToolError` instead.
+
+### A complete loop with the Anthropic API
+
+<Code>
+```python
+import anthropic
+from solathon import Client
+from solathon.agent import SolanaToolkit
+
+toolkit = SolanaToolkit(Client("https://api.mainnet-beta.solana.com"))
+anthropic_client = anthropic.Anthropic()
+messages = [{"role": "user", "content": "How much SOL does B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai hold?"}]
+
+while True:
+    response = anthropic_client.messages.create(
+        model="claude-sonnet-5-6",
+        max_tokens=1024,
+        tools=toolkit.anthropic_tools(),
+        messages=messages,
+    )
+    if response.stop_reason != "tool_use":
+        break
+    messages.append({"role": "assistant", "content": response.content})
+    messages.append({
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": block.id, "content": toolkit.run(block.name, block.input)}
+            for block in response.content
+            if block.type == "tool_use"
+        ],
+    })
+
+print(response.content[0].text)
+```
+</Code>
+
+### Tools
+
+Read-only tools, always available:
+
+| Tool | What it does |
+| --- | --- |
+| `get_wallet_address` | The agent's wallet address, the cluster, and whether it may send transactions |
+| `get_network_status` | Cluster name, slot, block height, epoch, node version |
+| `get_sol_balance` | SOL balance of an address |
+| `get_token_balance` | Balance of one SPL token (classic or Token-2022) |
+| `get_token_balances` | Every token an address holds |
+| `get_token_info` | A mint's decimals, supply, authorities, extensions and on-chain metadata |
+| `get_account_info` | Owner program, lamports, data size and what kind of account it is |
+| `get_recent_transactions` | Latest signatures involving an address |
+| `get_transaction` | A decoded transaction: status, fee, instructions in plain words, balance changes |
+| `get_associated_token_address` | A wallet's token account address for a mint |
+| `validate_address` | Whether a string is a valid Solana address |
+
+Tools that sign transactions, only with a wallet and `allow_transactions=True`:
+
+| Tool | What it does |
+| --- | --- |
+| `transfer_sol` | Send SOL and wait for confirmation |
+| `transfer_token` | Send an SPL token, creating the recipient's token account if needed |
+| `create_token` | Create a new token, optionally with a name and symbol |
+| `mint_tokens` | Issue supply of a token the agent created, or one listed in `token_limits` |
+| `request_airdrop` | Request test SOL (not on mainnet) |
+
+### Letting an agent spend
+
+<Callout type="warning">
+  A model can be wrong, and text it reads can try to steer it. Give an agent a
+  dedicated wallet holding only what you are willing to lose, and keep the
+  limits below as tight as the task allows.
+</Callout>
+
+<Code>
+```python
+from solathon import Client, Keypair
+from solathon.agent import SolanaToolkit, ToolCall
+
+def ask_me(call: ToolCall) -> bool:
+    return input(f"{call.summary}. Allow? [y/N] ").lower() == "y"
+
+toolkit = SolanaToolkit(
+    Client("https://api.devnet.solana.com"),
+    Keypair.from_env("SOLANA_PRIVATE_KEY"),
+    allow_transactions=True,
+    max_sol_per_transfer="0.05",
+    max_sol_total="0.5",
+    max_fee_and_rent_sol="0.02",
+    token_limits={"4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": "25"},
+    max_transactions=10,
+    allowed_recipients=["B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai"],
+    approve=ask_me,
+)
+```
+</Code>
+
+Every check runs before anything is signed:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `allow_transactions` | `False` | Signing tools do not exist unless this is `True` |
+| `allow_mainnet` | `False` | Transactions on mainnet-beta are refused unless this is `True`. The cluster is checked before every transaction |
+| `max_sol_per_transfer` | `"0.1"` | Largest single SOL transfer |
+| `max_sol_total` | `"1"` | Total SOL the toolkit may transfer. An attempt whose outcome is unknown still counts |
+| `max_fee_and_rent_sol` | `None` | Total SOL for transaction fees and rent of created accounts (new mints or token accounts). Defaults to `max_sol_total` when `None` |
+| `token_limits` | none | Mints the agent may send or mint, each with a cap per call. Unlisted mints are refused, except that the agent may mint a token it created itself |
+| `max_transactions` | `25` | How many transactions the toolkit may send in total |
+| `allowed_recipients` | any | If set, transfers and mints may only go to these addresses. An empty list allows none. Direct token-account recipients must be controlled by an allowlisted owner and have an immutable owner (classic SPL Token accounts are refused; pass the wallet instead) |
+| `approve` | none | Callback given a `ToolCall` (`name`, `arguments`, `summary`). Only a return value of exactly `True` proceeds; anything else, or an exception, refuses |
+
+`max_sol_total` counts SOL transferred, while `max_fee_and_rent_sol` (which
+defaults to `max_sol_total`) caps estimated transaction fees and account-creation
+rent, so `max_sol_total="0"` also blocks fees and rent unless you set
+`max_fee_and_rent_sol` explicitly. Both `SolanaToolkit.call()` and `solathon-mcp`
+validate inputs against strict tool schemas (`additionalProperties: False`) and
+reject unknown arguments, missing required arguments, or mistyped values with a
+`ToolError`. State-changing tools run one at a time, so the limits hold when
+calls arrive concurrently.
+
+The private key never appears in a tool definition, a tool result or an error
+message. Error text given to the model never contains the RPC URL either, since
+provider URLs often carry an API key.
+
+## MCP server
+
+<Code>
+```bash
+pip install "solathon[mcp]"
+solathon-mcp --list-tools     # print the tools as JSON and exit
+```
+</Code>
+
+Add it to an MCP client. Claude Code:
+
+<Code>
+```bash
+claude mcp add solana -e SOLANA_RPC_URL=devnet -- solathon-mcp
+```
+</Code>
+
+Claude Desktop, Cursor and other clients that use a JSON configuration:
+
+<Code>
+```json
+{
+  "mcpServers": {
+    "solana": {
+      "command": "solathon-mcp",
+      "env": { "SOLANA_RPC_URL": "mainnet" }
+    }
+  }
+}
+```
+</Code>
+
+The server is read-only unless you give it a wallet and switch transactions on:
+
+| Variable | Meaning |
+| --- | --- |
+| `SOLANA_RPC_URL` | An RPC URL, or `mainnet` (default), `devnet`, `testnet`, `localnet` |
+| `SOLANA_PRIVATE_KEY` | Optional wallet: base58 secret key, JSON byte array, or keypair file path |
+| `SOLATHON_ALLOW_TRANSACTIONS` | `1` exposes the signing tools. Needs a wallet |
+| `SOLATHON_ALLOW_MAINNET` | `1` allows transactions on mainnet-beta |
+| `SOLATHON_MAX_SOL_PER_TRANSFER` | Default `0.1` |
+| `SOLATHON_MAX_SOL_TOTAL` | Default `1`, per server process |
+| `SOLATHON_MAX_FEE_AND_RENT_SOL` | Optional SOL cap for fees and rent; defaults to `SOLATHON_MAX_SOL_TOTAL` when unset |
+| `SOLATHON_TOKEN_LIMITS` | `mint=limit` pairs separated by commas |
+| `SOLATHON_ALLOWED_RECIPIENTS` | Comma-separated addresses. Leave it unset to allow any recipient; set but empty is an error |
+| `SOLATHON_MAX_TRANSACTIONS` | Default `25`, per server process |
+
+Public RPC endpoints are rate limited; set `SOLANA_RPC_URL` to a provider URL for regular use. Listing all of a wallet's tokens needs a provider endpoint.
+
+To serve a toolkit you built yourself:
+
+<Code>
+```python
+from solathon.mcp_server import build_server
+
+build_server(toolkit).run()
+```
+</Code>
+
+## Docs for models
+
+| What | Where |
+| --- | --- |
+| Index of every page with one-line descriptions | [`/llms.txt`](https://solathon.vercel.app/llms.txt) |
+| The whole documentation in one file | [`/llms-full.txt`](https://solathon.vercel.app/llms-full.txt) |
+| Any page as Markdown | Add `.md` to its URL, or send `Accept: text/markdown` |
+| Usage guide shipped in the wheel | `solathon/.agents/skills/solathon/SKILL.md` |
+
+To point a coding agent at Solathon in your own project, add this to its instructions file (`AGENTS.md`, `CLAUDE.md` or similar):
+
+<Code>
+```markdown
+## Solana
+
+Use the `solathon` package for anything on Solana. Read its guide before writing code:
+`python -c "import solathon, pathlib; print((pathlib.Path(solathon.__file__).parent / '.agents/skills/solathon/SKILL.md').read_text())"`
+Reference: https://solathon.vercel.app/llms.txt
+```
+</Code>

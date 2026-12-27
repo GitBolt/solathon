@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from hmac import compare_digest
 from pathlib import Path
 
 from nacl.public import PrivateKey as NaclPrivateKey
@@ -8,7 +9,7 @@ from nacl.signing import SignedMessage, SigningKey
 
 from .core.base58 import b58decode, b58encode, b58encode_str
 from .publickey import PublicKey
-from .signature import Signature
+from .signature import Signature, _message_bytes
 
 
 class PrivateKey:
@@ -41,7 +42,7 @@ class PrivateKey:
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, PrivateKey):
-            return self._byte_value == other._byte_value
+            return compare_digest(self._byte_value, other._byte_value)
         return NotImplemented
 
     def __hash__(self) -> int:
@@ -54,46 +55,59 @@ class PrivateKey:
 class Keypair:
     """High-performance Ed25519 Solana keypair with zero Rust dependencies."""
 
-    __slots__ = ("key_pair", "public_key", "private_key")
+    __slots__ = ("_key_pair", "_public_key", "_private_key")
 
     def __init__(
         self,
         value: SigningKey | NaclPrivateKey | bytes | None = None,
     ) -> None:
         if value is None:
-            self.key_pair = SigningKey.generate()
+            self._key_pair = SigningKey.generate()
         elif isinstance(value, SigningKey):
-            self.key_pair = value
+            self._key_pair = value
         elif isinstance(value, NaclPrivateKey):
-            self.key_pair = SigningKey(bytes(value))
+            self._key_pair = SigningKey(bytes(value))
         elif isinstance(value, bytes) and len(value) == 32:
-            self.key_pair = SigningKey(value)
+            self._key_pair = SigningKey(value)
         else:
             raise ValueError(
                 "Keypair initialization value must be a 32-byte seed or a "
                 "PyNaCl SigningKey/PrivateKey object"
             )
-        verify_key = bytes(self.key_pair.verify_key)
-        self.public_key = PublicKey._from_trusted_bytes(verify_key)
-        self.private_key = PrivateKey(bytes(self.key_pair) + verify_key)
+        verify_key = bytes(self._key_pair.verify_key)
+        self._public_key = PublicKey._from_trusted_bytes(verify_key)
+        self._private_key = PrivateKey(bytes(self._key_pair) + verify_key)
+
+    @property
+    def key_pair(self) -> SigningKey:
+        """The underlying PyNaCl signing key (read-only)."""
+        return self._key_pair
+
+    @property
+    def public_key(self) -> PublicKey:
+        """The wallet address (read-only)."""
+        return self._public_key
+
+    @property
+    def private_key(self) -> PrivateKey:
+        """The 64-byte secret key (read-only, redacted when printed)."""
+        return self._private_key
 
     def sign(self, message: str | bytes) -> SignedMessage:
         """Sign a message and return a PyNaCl ``SignedMessage`` (with ``.signature``)."""
-        if isinstance(message, str):
-            message = message.encode("utf-8")
-
-        if isinstance(message, bytes):
-            return self.key_pair.sign(message)
-
-        raise TypeError("Message argument must be either string or bytes")
+        return self._key_pair.sign(_message_bytes(message))
 
     def sign_message(self, message: bytes | str) -> Signature:
-        """Sign a message and return a typed :class:`Signature`."""
+        """Sign a message and return a typed :class:`Signature`.
+
+        A ``str`` is encoded as UTF-8 and bytes-like values are signed as they
+        are; :meth:`Signature.verify` applies the same rule.
+        """
         return Signature._from_trusted_bytes(self.sign(message).signature)
 
     def secret(self) -> bytes:
         """Return the 32-byte Ed25519 secret seed."""
-        return bytes(self.key_pair)
+        return bytes(self._key_pair)
 
     def to_base58_string(self) -> str:
         """Explicitly export the 64-byte keypair encoded as Base58 text."""
@@ -109,8 +123,11 @@ class Keypair:
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, Keypair):
-            return self.private_key._byte_value == other.private_key._byte_value
+            return self._private_key == other._private_key
         return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._public_key)
 
     def __repr__(self) -> str:
         return f"Keypair(public_key={self.public_key!r})"
@@ -140,13 +157,13 @@ class Keypair:
         if isinstance(private_key, list):
             try:
                 private_key = bytes(private_key)
-            except (TypeError, ValueError) as error:
-                raise ValueError("Private key list must contain byte values") from error
+            except (TypeError, ValueError):
+                raise ValueError("Private key list must contain byte values") from None
         elif isinstance(private_key, str):
             try:
                 private_key = b58decode(private_key)
-            except ValueError as error:
-                raise ValueError("Private key must be valid base58") from error
+            except ValueError:
+                raise ValueError("Private key must be valid base58") from None
         elif isinstance(private_key, bytearray):
             private_key = bytes(private_key)
         elif not isinstance(private_key, bytes):
@@ -159,6 +176,121 @@ class Keypair:
         if len(private_key) == 64 and private_key[32:] != keypair.public_key._bytes:
             raise ValueError("Private key public-key bytes do not match its seed")
         return keypair
+
+    @classmethod
+    def from_mnemonic(
+        cls,
+        mnemonic: str,
+        passphrase: str = "",
+        *,
+        account: int = 0,
+        path: str | None = None,
+    ) -> Keypair:
+        """Derive a wallet keypair from a BIP-39 seed phrase.
+
+        With the defaults this is the first account Phantom, Solflare,
+        Backpack and Ledger Live show for the phrase (``m/44'/501'/0'/0'``).
+
+        Args:
+            mnemonic: 12 to 24 BIP-39 English words.
+            passphrase: Optional BIP-39 passphrase.
+            account: Wallet account index (0 is the first account).
+            path: Explicit derivation path, overriding ``account``.
+
+        Example:
+            >>> from solathon.mnemonic import generate_mnemonic
+            >>> wallet = Keypair.from_mnemonic(generate_mnemonic())
+            >>> second = Keypair.from_mnemonic(phrase, account=1)
+
+        For a phrase printed by ``solana-keygen new`` use
+        :meth:`from_seed_phrase_and_passphrase` instead.
+        """
+        from .mnemonic import keypair_from_mnemonic
+
+        return keypair_from_mnemonic(mnemonic, passphrase, account=account, path=path)
+
+    @classmethod
+    def from_seed_phrase_and_passphrase(
+        cls, seed_phrase: str, passphrase: str = ""
+    ) -> Keypair:
+        """Recreate a ``solana-keygen new`` keypair from its seed phrase.
+
+        The Solana CLI applies no HD derivation by default, so this differs
+        from :meth:`from_mnemonic`. It returns the same key as the solders
+        method of the same name: both use the phrase and passphrase exactly as
+        given, so stray whitespace or different Unicode forms change the key.
+        """
+        from .mnemonic import keypair_from_seed_phrase
+
+        return keypair_from_seed_phrase(seed_phrase, passphrase)
+
+    @classmethod
+    def from_env(cls, name: str = "SOLANA_PRIVATE_KEY") -> Keypair:
+        """Load a keypair from an environment variable.
+
+        The variable may hold a base58 secret key (what Phantom exports), a
+        JSON byte array (the Solana CLI format), or the path of a keypair
+        JSON file. This keeps secrets out of source code.
+
+        Args:
+            name: Environment variable to read.
+
+        Raises:
+            KeyError: The variable is not set.
+            ValueError: Its value is not a recognizable secret key.
+
+        Example:
+            >>> wallet = Keypair.from_env()                 # SOLANA_PRIVATE_KEY
+            >>> wallet = Keypair.from_env("PAYER_KEYPAIR")
+        """
+        import os
+
+        value = os.environ.get(name, "").strip()
+        if not value:
+            raise KeyError(
+                f"Environment variable {name} is not set. Set it to a base58 "
+                "secret key, a JSON byte array, or a keypair file path."
+            )
+        keypair = cls._from_env_value(value)
+        if keypair is None:
+            # Raised outside any handler so that neither the message nor a
+            # chained exception can carry the value: it is secret material.
+            raise ValueError(
+                f"{name} is not a base58 secret key, a JSON byte array, or the "
+                "path of a readable keypair file"
+            )
+        return keypair
+
+    @classmethod
+    def _from_env_value(cls, value: str) -> Keypair | None:
+        """Parse a :meth:`from_env` value, returning ``None`` when it is invalid."""
+        try:
+            is_file = Path(value).expanduser().is_file()
+        except (OSError, RuntimeError, ValueError):
+            is_file = False
+        try:
+            if is_file:
+                return cls.from_file(value)
+            if value.startswith("["):
+                return cls.from_private_key(json.loads(value))
+            return cls.from_private_key(value)
+        except (OSError, RecursionError, TypeError, ValueError):
+            return None
+
+    @classmethod
+    def from_bytes(cls, raw: bytes | bytearray | list[int]) -> Keypair:
+        """Create a keypair from 64 secret-key bytes (or a 32-byte seed).
+
+        Alias of :meth:`from_private_key`, named as in solders.
+        """
+        return cls.from_private_key(raw)
+
+    def pubkey(self) -> PublicKey:
+        """Return the public key. Same as the ``public_key`` attribute.
+
+        Provided because solders spells it ``keypair.pubkey()``.
+        """
+        return self.public_key
 
     @classmethod
     def from_file(cls, file_path: str | Path) -> Keypair:

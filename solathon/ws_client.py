@@ -17,6 +17,7 @@ import websockets
 from websockets.asyncio.client import ClientConnection
 
 from .core.http import _encode_param
+from .core.rpc import unwrap_rpc_envelope
 from .core.types import Commitment
 from .publickey import PublicKey, PublicKeyLike
 from .utils import RPCRequestError, validate_commitment
@@ -40,13 +41,19 @@ def normalize_ws_endpoint(endpoint: str) -> str:
         )
     ws_scheme = "wss" if scheme == "https" else "ws"
     netloc = parsed.netloc
-    if parsed.port == 8899 and parsed.hostname in ("localhost", "127.0.0.1", "0.0.0.0"):
-        netloc = f"{parsed.hostname}:8900"
+    local_hosts = ("localhost", "127.0.0.1", "0.0.0.0", "::1")
+    if parsed.port == 8899 and parsed.hostname in local_hosts:
+        netloc = f"{netloc.removesuffix(':8899')}:8900"
     return urlunsplit((ws_scheme, netloc, parsed.path, parsed.query, parsed.fragment))
 
 
 class Subscription:
-    """Async iterator & context manager for a live Solana PubSub subscription."""
+    """Async iterator & context manager for a live Solana PubSub subscription.
+
+    If the connection drops, waiting and later reads raise
+    :class:`RPCRequestError`. Subscriptions are not restored automatically, so
+    subscribe again on the same client, which reconnects.
+    """
 
     __slots__ = (
         "_client",
@@ -71,14 +78,12 @@ class Subscription:
 
     async def recv(self, timeout: float | None = None) -> Any:
         """Wait for the next notification on this subscription."""
-        if timeout is None:
+        async with asyncio.timeout(timeout):
             item = await self._queue.get()
-        else:
-            item = await asyncio.wait_for(self._queue.get(), timeout=timeout)
-        if item is _STREAM_CLOSED:
-            raise StopAsyncIteration
-        if isinstance(item, Exception):
-            raise item
+        if item is _STREAM_CLOSED or isinstance(item, Exception):
+            # Keep the end marker so other and later readers wake up too.
+            self._queue.put_nowait(item)
+            raise StopAsyncIteration if item is _STREAM_CLOSED else item
         return item
 
     async def unsubscribe(self) -> bool:
@@ -87,7 +92,7 @@ class Subscription:
             return True
         self._closed = True
         return await self._client._unsubscribe(
-            self._unsubscribe_method, self.subscription_id
+            self._unsubscribe_method, self.subscription_id, self._queue
         )
 
     def __aiter__(self) -> AsyncIterator[Any]:
@@ -96,12 +101,7 @@ class Subscription:
     async def __anext__(self) -> Any:
         if self._closed and self._queue.empty():
             raise StopAsyncIteration
-        item = await self._queue.get()
-        if item is _STREAM_CLOSED:
-            raise StopAsyncIteration
-        if isinstance(item, Exception):
-            raise item
-        return item
+        return await self.recv()
 
     async def __aenter__(self) -> Subscription:
         return self
@@ -119,10 +119,15 @@ class AsyncWebSocketClient:
     Usage::
 
         async with AsyncWebSocketClient("https://api.devnet.solana.com") as ws:
-            async with ws.slot_subscribe() as slots:
+            async with await ws.slot_subscribe() as slots:
                 async for slot_info in slots:
                     print(slot_info)
                     break
+
+    Args:
+        endpoint: RPC URL (``http``, ``https``, ``ws`` or ``wss``).
+        max_queue_size: Notifications kept per subscription. When a slow reader
+            fills the queue the oldest ones are dropped. ``None`` is unbounded.
     """
 
     def __init__(
@@ -134,7 +139,10 @@ class AsyncWebSocketClient:
         close_timeout: float = 10.0,
         max_size: int | None = 16 * 1024 * 1024,
         additional_headers: Mapping[str, str] | None = None,
+        max_queue_size: int | None = None,
     ) -> None:
+        if max_queue_size is not None and max_queue_size < 1:
+            raise ValueError("max_queue_size must be at least 1")
         self.endpoint = normalize_ws_endpoint(endpoint)
         self.ping_interval = ping_interval
         self.ping_timeout = ping_timeout
@@ -143,14 +151,19 @@ class AsyncWebSocketClient:
         self.additional_headers = (
             dict(additional_headers) if additional_headers else None
         )
+        self.max_queue_size = max_queue_size
 
         self._ws: ClientConnection | None = None
         self._recv_task: asyncio.Task[None] | None = None
         self._request_id = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._subscriptions: dict[int, asyncio.Queue[Any]] = {}
-        # Buffer notifications that arrive before the subscribe response is processed.
+        # In-flight subscribe requests, mapped to their unsubscribe method.
+        self._subscribing: dict[int, str] = {}
+        # Notifications that arrive before their subscribe response.
         self._early_notifications: dict[int, list[Any]] = {}
+        self._connect_lock = asyncio.Lock()
+        self._cleanup_tasks: set[asyncio.Task[bool]] = set()
 
     @property
     def is_connected(self) -> bool:
@@ -161,20 +174,23 @@ class AsyncWebSocketClient:
         )
 
     async def connect(self) -> AsyncWebSocketClient:
-        if self._ws is not None:
-            return self
-        self._ws = await websockets.connect(
-            self.endpoint,
-            ping_interval=self.ping_interval,
-            ping_timeout=self.ping_timeout,
-            close_timeout=self.close_timeout,
-            max_size=self.max_size,
-            additional_headers=self.additional_headers,
-        )
-        self._recv_task = asyncio.create_task(self._receive_loop())
+        """Open the connection, or reopen it if the previous one dropped."""
+        async with self._connect_lock:
+            if self.is_connected:
+                return self
+            self._ws = await websockets.connect(
+                self.endpoint,
+                ping_interval=self.ping_interval,
+                ping_timeout=self.ping_timeout,
+                close_timeout=self.close_timeout,
+                max_size=self.max_size,
+                additional_headers=self.additional_headers,
+            )
+            self._recv_task = asyncio.create_task(self._receive_loop(self._ws))
         return self
 
     async def close(self) -> None:
+        """Close the connection and end every subscription."""
         ws = self._ws
         self._ws = None
         if ws is not None:
@@ -190,13 +206,18 @@ class AsyncWebSocketClient:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
+        self._end_all(RPCRequestError("WebSocket connection closed"), _STREAM_CLOSED)
+
+    def _end_all(self, error: Exception, marker: Any) -> None:
+        """Wake every waiting request with ``error`` and reader with ``marker``."""
         for future in self._pending.values():
             if not future.done():
-                future.set_exception(RPCRequestError("WebSocket connection closed"))
+                future.set_exception(error)
         self._pending.clear()
         for queue in self._subscriptions.values():
-            queue.put_nowait(_STREAM_CLOSED)
+            queue.put_nowait(marker)
         self._subscriptions.clear()
+        self._subscribing.clear()
         self._early_notifications.clear()
 
     async def __aenter__(self) -> AsyncWebSocketClient:
@@ -205,61 +226,100 @@ class AsyncWebSocketClient:
     async def __aexit__(self, *args: Any) -> None:
         await self.close()
 
-    async def _receive_loop(self) -> None:
-        assert self._ws is not None
+    async def _receive_loop(self, ws: ClientConnection) -> None:
+        cause: Exception | None = None
         try:
-            async for raw_message in self._ws:
-                payload = json.loads(raw_message)
-                if not isinstance(payload, dict):
+            async for raw_message in ws:
+                try:
+                    payload = json.loads(raw_message)
+                except ValueError:
                     continue
-                if "id" in payload and payload["id"] in self._pending:
-                    req_id = payload["id"]
-                    future = self._pending.pop(req_id)
-                    if not future.done():
-                        if "error" in payload and payload["error"]:
-                            err = payload["error"]
-                            future.set_exception(
-                                RPCRequestError(
-                                    f"RPC Error {err.get('code')}: {err.get('message')}",
-                                    code=err.get("code"),
-                                    data=err.get("data"),
-                                    error=err,
-                                    response=payload,
-                                )
-                            )
-                        else:
-                            future.set_result(payload.get("result"))
-                elif "method" in payload and "params" in payload:
-                    params = payload["params"]
-                    sub_id = params.get("subscription")
-                    result = params.get("result")
-                    if sub_id is None:
-                        continue
-                    queue = self._subscriptions.get(sub_id)
-                    if queue is not None:
-                        queue.put_nowait(result)
-                    else:
-                        self._early_notifications.setdefault(sub_id, []).append(result)
-        except asyncio.CancelledError:
-            raise
+                if isinstance(payload, dict):
+                    self._handle_message(payload)
         except Exception as error:
-            for future in self._pending.values():
-                if not future.done():
-                    future.set_exception(error)
-            self._pending.clear()
-            for queue in self._subscriptions.values():
-                queue.put_nowait(error)
-            self._subscriptions.clear()
+            cause = error
+        if self._ws is not ws:
+            return  # close() was called and ends the subscriptions itself.
+        dropped = RPCRequestError(
+            f"WebSocket connection lost: {cause or 'closed by the server'}"
+        )
+        dropped.__cause__ = cause
+        self._end_all(dropped, dropped)
 
-    async def _send_rpc(self, method: str, params: list[Any] | None = None) -> Any:
-        if self._ws is None:
+    def _handle_message(self, payload: dict[str, Any]) -> None:
+        req_id = payload.get("id")
+        if req_id in self._pending:
+            self._handle_response(req_id, payload)
+            return
+        params = payload.get("params")
+        if "method" not in payload or not isinstance(params, dict):
+            return
+        sub_id = params.get("subscription")
+        if sub_id is None:
+            return
+        queue = self._subscriptions.get(sub_id)
+        if queue is not None:
+            self._enqueue(queue, params.get("result"))
+        elif self._subscribing:
+            self._early_notifications.setdefault(sub_id, []).append(
+                params.get("result")
+            )
+
+    def _handle_response(self, req_id: int, payload: dict[str, Any]) -> None:
+        future = self._pending.pop(req_id)
+        unsubscribe_method = self._subscribing.pop(req_id, None)
+        try:
+            result = unwrap_rpc_envelope(payload)
+        except RPCRequestError as error:
+            if not future.done():
+                future.set_exception(error)
+        else:
+            if unsubscribe_method is not None and isinstance(result, int):
+                # Register here so the next message already finds its queue.
+                queue: asyncio.Queue[Any] = asyncio.Queue()
+                self._subscriptions[result] = queue
+                for item in self._early_notifications.pop(result, []):
+                    self._enqueue(queue, item)
+                if future.done():  # The caller was cancelled while subscribing.
+                    self._discard(unsubscribe_method, result, queue)
+            if not future.done():
+                future.set_result(result)
+        if not self._subscribing:
+            self._early_notifications.clear()
+
+    def _enqueue(self, queue: asyncio.Queue[Any], item: Any) -> None:
+        if self.max_queue_size is not None and queue.qsize() >= self.max_queue_size:
+            queue.get_nowait()
+        queue.put_nowait(item)
+
+    def _discard(
+        self, unsubscribe_method: str, subscription_id: int, queue: asyncio.Queue[Any]
+    ) -> None:
+        """Unsubscribe in the background when nobody owns the subscription."""
+        task = asyncio.create_task(
+            self._unsubscribe(unsubscribe_method, subscription_id, queue)
+        )
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
+
+    async def _send_rpc(
+        self,
+        method: str,
+        params: list[Any] | None = None,
+        *,
+        unsubscribe_method: str | None = None,
+    ) -> Any:
+        if not self.is_connected:
             await self.connect()
-        assert self._ws is not None
+        ws = self._ws
+        if ws is None:
+            raise RPCRequestError("WebSocket connection closed")
         self._request_id += 1
         req_id = self._request_id
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[Any] = loop.create_future()
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[req_id] = future
+        if unsubscribe_method is not None:
+            self._subscribing[req_id] = unsubscribe_method
         request = {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -267,10 +327,21 @@ class AsyncWebSocketClient:
             "params": _encode_param(params or []),
         }
         try:
-            await self._ws.send(json.dumps(request, separators=(",", ":")))
-            return await future
-        except Exception:
+            await ws.send(json.dumps(request, separators=(",", ":")))
+        except BaseException:
             self._pending.pop(req_id, None)
+            self._subscribing.pop(req_id, None)
+            raise
+        # On cancellation the entry stays, so the late response is still matched.
+        try:
+            return await future
+        except asyncio.CancelledError:
+            if unsubscribe_method is not None and not future.cancelled():
+                # Cancelled just after the subscription became active.
+                sub_id = None if future.exception() else future.result()
+                queue = self._subscriptions.get(sub_id)
+                if queue is not None:
+                    self._discard(unsubscribe_method, sub_id, queue)
             raise
 
     async def _subscribe(
@@ -279,29 +350,32 @@ class AsyncWebSocketClient:
         unsubscribe_method: str,
         params: list[Any] | None = None,
     ) -> Subscription:
-        sub_id = await self._send_rpc(subscribe_method, params)
-        if not isinstance(sub_id, int):
+        sub_id = await self._send_rpc(
+            subscribe_method, params, unsubscribe_method=unsubscribe_method
+        )
+        queue = self._subscriptions.get(sub_id) if isinstance(sub_id, int) else None
+        if queue is None:
             raise RPCRequestError(
-                f"{subscribe_method} did not return a subscription id",
+                f"{subscribe_method} did not return an active subscription",
                 data=sub_id,
             )
-        queue: asyncio.Queue[Any] = asyncio.Queue()
-        self._subscriptions[sub_id] = queue
-        early = self._early_notifications.pop(sub_id, None)
-        if early:
-            for item in early:
-                queue.put_nowait(item)
         return Subscription(self, sub_id, unsubscribe_method, queue)
 
-    async def _unsubscribe(self, unsubscribe_method: str, subscription_id: int) -> bool:
-        queue = self._subscriptions.pop(subscription_id, None)
-        if queue is not None:
-            queue.put_nowait(_STREAM_CLOSED)
-        if self._ws is None:
+    async def _unsubscribe(
+        self,
+        unsubscribe_method: str,
+        subscription_id: int,
+        queue: asyncio.Queue[Any],
+    ) -> bool:
+        if self._subscriptions.get(subscription_id) is not queue:
+            # The connection it belonged to is gone. After a reconnect the same
+            # id may name someone else's subscription, so send nothing.
             return True
+        del self._subscriptions[subscription_id]
+        queue.put_nowait(_STREAM_CLOSED)
         try:
-            result = await self._send_rpc(unsubscribe_method, [subscription_id])
-            return bool(result)
+            async with asyncio.timeout(self.close_timeout):
+                return bool(await self._send_rpc(unsubscribe_method, [subscription_id]))
         except Exception:
             return False
 
@@ -315,9 +389,15 @@ class AsyncWebSocketClient:
         *,
         commitment: Commitment | None = None,
         encoding: str = "base64",
+        data_slice: dict[str, int] | None = None,
     ) -> Subscription:
-        """Subscribe to lamport or data changes on a specific account."""
+        """Subscribe to lamport or data changes on a specific account.
+
+        ``data_slice`` is honoured by Agave 4.4 and newer.
+        """
         config: dict[str, Any] = {"encoding": encoding}
+        if data_slice is not None:
+            config["dataSlice"] = data_slice
         if commitment is not None:
             config.update(validate_commitment(commitment))
         return await self._subscribe(
@@ -334,7 +414,7 @@ class AsyncWebSocketClient:
         encoding: str = "json",
         transaction_details: str = "full",
         show_rewards: bool | None = None,
-        max_supported_transaction_version: int | None = 0,
+        max_supported_transaction_version: int | None = 1,
     ) -> Subscription:
         """Subscribe to full block notifications (requires validator support)."""
         config: dict[str, Any] = {
@@ -363,6 +443,7 @@ class AsyncWebSocketClient:
 
         ``filter_`` may be ``"all"``, ``"allWithVotes"``, a :class:`PublicKey`
         (automatically wrapped in ``{"mentions": [str(pk)]}``), or a filter dict.
+        Agave 5.0 removed ``"allWithVotes"``.
         """
         normalized_filter: Any = (
             {"mentions": [str(filter_)]} if isinstance(filter_, PublicKey) else filter_
@@ -379,9 +460,15 @@ class AsyncWebSocketClient:
         commitment: Commitment | None = None,
         encoding: str = "base64",
         filters: list[dict[str, Any]] | None = None,
+        data_slice: dict[str, int] | None = None,
     ) -> Subscription:
-        """Subscribe to updates for all accounts owned by ``program_id``."""
+        """Subscribe to updates for all accounts owned by ``program_id``.
+
+        ``data_slice`` is honoured by Agave 4.4 and newer.
+        """
         config: dict[str, Any] = {"encoding": encoding}
+        if data_slice is not None:
+            config["dataSlice"] = data_slice
         if commitment is not None:
             config.update(validate_commitment(commitment))
         if filters is not None:
@@ -427,7 +514,7 @@ class AsyncWebSocketClient:
         )
 
     async def vote_subscribe(self) -> Subscription:
-        """Subscribe to validator vote notifications (requires validator flag)."""
+        """Subscribe to validator vote notifications (removed in Agave 5.0)."""
         return await self._subscribe("voteSubscribe", "voteUnsubscribe", [])
 
     # ========================================================================
@@ -446,10 +533,17 @@ class AsyncWebSocketClient:
         Raises :class:`RPCRequestError` if the transaction failed on-chain or
         ``TimeoutError`` if ``timeout`` seconds elapse first.
         """
-        async with await self.signature_subscribe(
-            signature, commitment=commitment
-        ) as sub:
-            notification = await sub.recv(timeout=timeout)
+        async with asyncio.timeout(timeout):
+            async with await self.signature_subscribe(
+                signature, commitment=commitment
+            ) as sub:
+                try:
+                    notification = await sub.recv()
+                except StopAsyncIteration:
+                    raise RPCRequestError(
+                        "WebSocket connection closed before transaction "
+                        f"{signature} was confirmed"
+                    ) from None
         value = (
             notification.get("value")
             if isinstance(notification, dict)

@@ -1,0 +1,188 @@
+---
+title: Coming from solana-py or solders
+description: Translation tables from solana-py, solders, spl.token and anchorpy names to their Solathon equivalents, with the differences in behaviour to watch for.
+---
+
+import { Callout } from 'nextra/components'
+import { Code } from '../components/Code'
+
+# Coming from solana-py or solders
+
+This page maps names you know to Solathon names. The left column was checked
+against solana 0.36.6, solders 0.26.0 and anchorpy 0.21.0. Other versions may
+differ.
+
+Solathon does not depend on these packages, and its objects are not theirs. To
+move a value across, use its bytes or base58 text: for example
+`PublicKey(str(pubkey))` or `Keypair.from_bytes(bytes(keypair))`.
+
+## Keys and signatures
+
+| solders | Solathon |
+| --- | --- |
+| `Pubkey.from_string(text)` | `PublicKey(text)` or `PublicKey.from_string(text)` |
+| `Pubkey.from_bytes(raw)`, `bytes(pubkey)` | `PublicKey.from_bytes(raw)`, `bytes(public_key)` |
+| `Pubkey.find_program_address(seeds, program_id)` | `PublicKey.find_program_address(seeds, program_id)` |
+| `Pubkey.create_with_seed(base, seed, program_id)` | `PublicKey.create_with_seed(base, seed, program_id)` |
+| `pubkey.is_on_curve()` | `public_key.is_on_curve()` |
+| `Keypair()` | `Keypair()` |
+| `keypair.pubkey()` | `keypair.public_key` (`keypair.pubkey()` also works) |
+| `Keypair.from_bytes(raw)`, `Keypair.from_seed(seed)` | `Keypair.from_bytes(raw)`, `Keypair.from_seed(seed)` |
+| `Keypair.from_base58_string(text)` | `Keypair.from_base58_string(text)` |
+| `str(keypair)` | `keypair.to_base58_string()` |
+| `Keypair.from_json(text)`, `keypair.to_json()` | `Keypair.from_file(path)`, `keypair.to_json()` |
+| `Keypair.from_seed_phrase_and_passphrase(phrase, passphrase)` | `Keypair.from_seed_phrase_and_passphrase(phrase, passphrase)` |
+| `Keypair.from_seed_and_derivation_path(seed, path)` | `Keypair.from_mnemonic(phrase, path=path)` |
+| `keypair.sign_message(message)` | `keypair.sign_message(message)` |
+| `Signature.from_string(text)`, `signature.verify(pubkey, message)` | `Signature(text)`, `signature.verify(public_key, message)` |
+| `Hash` | A base58 `str` |
+
+<Callout type="warning">
+  In solders, `str(keypair)` is the base58 secret key. In Solathon it is a
+  description that shows only the public key. Use `to_base58_string()` when you
+  mean to export the secret.
+</Callout>
+
+## Clients
+
+| solana-py | Solathon |
+| --- | --- |
+| `solana.rpc.api.Client(url)` | `solathon.Client(url)` |
+| `solana.rpc.async_api.AsyncClient(url)` | `solathon.AsyncClient(url)` |
+| `Client(url, commitment=Confirmed)` | Pass `commitment="confirmed"` to each method |
+| `solana.rpc.commitment.Confirmed` | `"confirmed"` |
+| `Client(url, extra_headers=...)` | `Client(url, headers=...)` |
+| `client.get_balance(key).value` | `client.get_balance(key)` |
+| `client.get_latest_blockhash().value.blockhash` | `client.get_latest_blockhash().blockhash` |
+| `client.get_account_info(key).value.data` | `client.get_account_info(key).decoded_data` |
+| `client.get_token_accounts_by_owner(owner, TokenAccountOpts(mint=mint))` | `client.get_token_accounts_by_owner(owner, mint_id=mint)` |
+| `client.request_airdrop(key, lamports)` | `client.airdrop(key, lamports=lamports)`, which also waits for it |
+| `client.confirm_transaction(signature)` | `client.confirm_transaction(signature)` |
+| `client.simulate_transaction(tx)` | `client.simulate_transaction(tx)` |
+| `solana.rpc.websocket_api.connect(url)` | `solathon.AsyncWebSocketClient(url)` |
+| `solana.exceptions.SolanaRpcException` | The `httpx` error itself |
+| `solana.rpc.core.RPCException` | `solathon.RPCRequestError` |
+
+## Instructions
+
+| solders | Solathon |
+| --- | --- |
+| `Instruction(program_id, data, accounts)` | `Instruction(keys=accounts, program_id=program_id, data=data)` |
+| `AccountMeta(pubkey, is_signer, is_writable)` | `AccountMeta(public_key, is_signer, is_writable)` |
+| `instruction.accounts` | `instruction.keys` |
+| `transfer(TransferParams(from_pubkey=a, to_pubkey=b, lamports=n))` | `transfer(a, b, n)` |
+| `create_account(CreateAccountParams(...))` | `create_account(from_public_key, new_account_public_key, lamports, space, program_id)` |
+| `transfer_many(from_pubkey, to_lamports)` | `transfer_many(from_public_key, recipients)` |
+| `create_nonce_account(...)` | `create_nonce_account(...)` |
+| `solders.compute_budget.set_compute_unit_limit(units)` | `solathon.set_compute_unit_limit(units)` |
+| `solders.compute_budget.set_compute_unit_price(price)` | `solathon.set_compute_unit_price(price)` |
+| `spl.memo.instructions.create_memo(MemoParams(...))` | `solathon.create_memo(text, [signer_public_key])` |
+| `decode_transfer(instruction)` and similar | `solathon.decode_instruction(instruction)` |
+
+The system builders are in `solathon.core.instructions`. They take plain
+arguments, not a params object.
+
+## Transactions
+
+| solders and solana-py | Solathon |
+| --- | --- |
+| `Transaction([keypair], Message(instructions, payer), blockhash)` | `Transaction(fee_payer=payer, signers=[keypair], instructions=instructions)` |
+| `client.send_transaction(tx).value` | `client.send_transaction(tx)` |
+| `send_transaction` and then `confirm_transaction` | `client.send_instructions(instructions, [keypair])` |
+| `TxOpts(skip_preflight=True, ...)` | `options={"skipPreflight": True}` with the RPC names |
+| `MessageV0.try_compile(payer, instructions, tables, blockhash)` | `MessageV0.compile(payer, instructions, blockhash, tables)` |
+| `VersionedTransaction(message, [keypair])` | `VersionedTransaction(message, [keypair])` |
+| `AddressLookupTableAccount(key, addresses)` | `AddressLookupTableAccount(key, addresses)` |
+| `bytes(tx)`, `Transaction.from_bytes(raw)` | `tx.serialize()`, `Transaction.from_buffer(raw)` |
+
+Note the argument order of `MessageV0.compile`: the blockhash comes before the
+lookup tables.
+
+A SOL transfer with solana-py and solders:
+
+<Code>
+```text
+blockhash = client.get_latest_blockhash().value.blockhash
+instruction = transfer(
+    TransferParams(from_pubkey=wallet.pubkey(), to_pubkey=recipient, lamports=10_000_000)
+)
+message = Message([instruction], wallet.pubkey())
+signature = client.send_transaction(Transaction([wallet], message, blockhash)).value
+client.confirm_transaction(signature)
+```
+</Code>
+
+The same with Solathon:
+
+<Code>
+```python
+signature = client.transfer_sol(wallet, recipient, sol="0.01")
+```
+</Code>
+
+## Tokens
+
+| spl.token | Solathon |
+| --- | --- |
+| `get_associated_token_address(owner, mint)` | `get_associated_token_address(owner, mint)` |
+| `create_associated_token_account(payer, owner, mint)` | `create_associated_token_account(payer, owner, mint, idempotent=False)` |
+| `create_idempotent_associated_token_account(payer, owner, mint)` | `create_associated_token_account(payer, owner, mint)` |
+| `transfer_checked(TransferCheckedParams(...))` | `transfer_checked(source, mint, destination, authority, amount, decimals)` |
+| `mint_to_checked(MintToCheckedParams(...))` | `mint_to_checked(mint, destination, authority, amount, decimals)` |
+| `initialize_mint(InitializeMintParams(...))` | `initialize_mint(mint, decimals, mint_authority)` |
+| `Token.create_mint(conn, payer, authority, decimals, program_id)` | `client.create_token(payer, decimals=decimals)` |
+| `token.mint_to(...)` | `client.mint_tokens(authority, mint, recipient, amount=...)` |
+| `token.transfer(...)`, `token.transfer_checked(...)` | `client.transfer_token(sender, recipient, mint, amount=...)` |
+| `token.get_balance(account)` | `client.get_token_balance(owner, mint)` |
+| `token.get_mint_info()` | `client.get_token_mint(mint)` |
+| `token.get_account_info(account)` | `client.get_token_account(account)` |
+
+The instruction builders are in `solathon.token`. For Token-2022, pass
+`token_program_id=TOKEN_2022_PROGRAM_ID` as a keyword. The client helpers read
+the token program from the chain.
+
+`Token.transfer` works with token accounts and base units. `transfer_token`
+works with wallet addresses, and with `amount=` in whole tokens or `base_units=`.
+
+## Anchor
+
+| anchorpy | Solathon |
+| --- | --- |
+| `Idl.from_json(text)` | Not needed. `Program` accepts a dict, JSON text or a file path. |
+| `Program(idl, program_id, provider)` | `Program(idl, program_id)` |
+| `await Program.at(address, provider)` | `Program.fetch(client, address)` |
+| `await Program.fetch_idl(address, provider)` | `solathon.anchor.fetch_idl(client, address)` |
+| `Provider`, `Wallet` | Not needed. Pass the client and signers to `send_instructions`. |
+| `program.instruction["name"](value, ctx=Context(accounts=accounts))` | `program.instruction("name", args, accounts)` |
+| `await program.rpc["name"](value, ctx=...)` | `client.send_instructions([program.instruction(...)], [wallet])` |
+| `await program.account["Counter"].fetch(address)` | `program.fetch_account(client, "Counter", address)` |
+| `program.coder.accounts.decode(data)` | `program.decode_account_any(data)` |
+| `program.coder.instruction.parse(data)` | `program.decode_instruction(data)` |
+| `EventParser(program_id, coder).parse_logs(logs, callback)` | `program.decode_events(logs)` |
+
+Arguments are passed by name in a dict, not by position. See
+[Anchor programs](/anchor).
+
+## Differences in behaviour
+
+- **Results are unwrapped.** Methods return the value, not a response object with
+  `.value`. Create the client with `clean_response=False` to get the full JSON-RPC
+  response as a dict.
+- **A missing account raises.** `get_account_info` raises `RPCRequestError` when
+  the account does not exist. In solana-py, `.value` is `None`.
+- **Signatures and blockhashes are strings.** RPC methods take and return base58
+  `str`.
+- **There is no client-wide commitment.** RPC methods use the node's default,
+  `finalized`, unless you pass one. The one-call helpers use `confirmed`.
+- **The blockhash can be left out.** `send_transaction` and
+  `send_and_confirm_transaction` fetch one for a `Transaction` that has none, and
+  then sign it.
+- **Transactions sign on request.** Creating a `Transaction` or
+  `VersionedTransaction` does not sign it. Call `sign()`, or let the client do it
+  when sending.
+- **`transfer_checked` can refuse.** If you pass the parsed mint in `extensions=`,
+  it rejects Token-2022 extensions that a plain transfer cannot handle, such as
+  transfer fees and hooks.
+
+If you try one of the other libraries' names on the `solathon` module, such as
+`solathon.Pubkey`, the error message tells you the Solathon name.

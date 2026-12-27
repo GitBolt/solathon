@@ -1,0 +1,196 @@
+---
+title: Quickstart
+description: Install Solathon, load a wallet, get devnet SOL, read balances, send SOL and tokens, create a token, and handle errors.
+---
+
+import { Callout } from 'nextra/components'
+import { Code } from '../components/Code'
+
+# Quickstart
+
+This page goes from an empty project to a confirmed token transfer on devnet.
+You need Python 3.11 or newer.
+
+## Install
+
+<Code>
+```bash
+pip install solathon
+```
+</Code>
+
+Solathon is a pure-Python package. No Rust toolchain is needed.
+
+## Load or create a wallet
+
+A wallet is a `Keypair`. Create one and save it in the file format the Solana
+CLI uses:
+
+<Code>
+```python
+from pathlib import Path
+
+from solathon import Keypair
+
+wallet = Keypair()
+Path("devnet-wallet.json").write_text(wallet.to_json())
+print("Address:", wallet.public_key)
+```
+</Code>
+
+Later, load it from the file. If you already use the Solana CLI, pass
+`"~/.config/solana/id.json"` instead.
+
+<Code>
+```python
+from solathon import Keypair
+
+wallet = Keypair.from_file("devnet-wallet.json")
+```
+</Code>
+
+<Callout type="warning">
+  The file holds the secret key in plain text. Anyone who reads it controls the
+  wallet. Keep it out of version control. [Wallets and seed phrases](/wallets)
+  covers environment variables and seed phrases.
+</Callout>
+
+## Get devnet SOL
+
+<Code>
+```python
+from solathon import Client
+
+client = Client("https://api.devnet.solana.com")
+client.airdrop(wallet.public_key, sol=1)
+```
+</Code>
+
+`airdrop` returns once the funds are usable. The public devnet faucet is rate
+limited and often refuses requests. If it does, use
+[faucet.solana.com](https://faucet.solana.com) and paste your address there.
+
+## Read balances
+
+<Code>
+```python
+print(client.get_sol_balance(wallet.public_key))                     # Decimal, SOL
+print(client.get_balance(wallet.public_key, commitment="confirmed"))  # int, lamports
+```
+</Code>
+
+`get_sol_balance` reads at `confirmed`. `get_balance` reads at the node's
+default, `finalized`, unless you say otherwise, so it can lag by some seconds.
+1 SOL is 1,000,000,000 lamports.
+
+## Send SOL
+
+<Code>
+```python
+recipient = "B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai"
+
+signature = client.transfer_sol(wallet, recipient, sol="0.01")
+print(f"https://explorer.solana.com/tx/{signature}?cluster=devnet")
+```
+</Code>
+
+The call returns after the transaction is confirmed. Pass amounts as strings or
+`Decimal` values so they stay exact.
+
+## Create a token
+
+<Code>
+```python
+token = client.create_token(wallet, decimals=6, name="Example", symbol="EXM")
+client.mint_tokens(wallet, token.mint, amount="1000")
+
+balance = client.get_token_balance(wallet.public_key, token.mint)
+print(token.mint, balance.ui_amount)
+```
+</Code>
+
+With a name and symbol, the token uses the Token-2022 program and stores both in
+the mint itself. Without them, `create_token` makes a classic SPL token.
+
+## Send a token
+
+<Code>
+```python
+signature = client.transfer_token(wallet, recipient, token.mint, amount="2.5")
+```
+</Code>
+
+The recipient is a wallet address. If it has no account for this token yet, the
+sender pays the rent to create one.
+
+## Handle errors
+
+<Code>
+```python
+from solathon import (
+    RPCRequestError,
+    SimulationError,
+    TransactionExpiredError,
+    TransactionFailedError,
+    TransactionOutcomeUnknownError,
+)
+
+try:
+    signature = client.transfer_sol(wallet, recipient, sol="0.01")
+except SimulationError as error:
+    print("Would fail, so it was not sent:", error)
+except TransactionFailedError as error:
+    print("Landed on chain and failed:", error.signature, error.err)
+except TransactionExpiredError as error:
+    print("Expired without landing:", error.signature)
+except TransactionOutcomeUnknownError as error:
+    print("Sent, outcome unknown. Check before retrying:", error.signature)
+except RPCRequestError as error:
+    print("The RPC node returned an error:", error)
+```
+</Code>
+
+Only the "unknown" case needs care: the payment may still land. Read
+[Retry safety](/helpers#retry-safety) before you add a retry loop around a
+payment.
+
+Close the client when you are done, or use it as a context manager
+(`with Client(...) as client:`).
+
+<Code>
+```python
+client.close()
+```
+</Code>
+
+## The same with asyncio
+
+`AsyncClient` has the same methods. Await them.
+
+<Code>
+```python
+import asyncio
+
+from solathon import AsyncClient, Keypair
+
+
+async def main() -> None:
+    wallet = Keypair.from_file("devnet-wallet.json")
+    recipient = "B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai"
+
+    async with AsyncClient("https://api.devnet.solana.com") as client:
+        print(await client.get_sol_balance(wallet.public_key))
+        signature = await client.transfer_sol(wallet, recipient, sol="0.01")
+        print("Confirmed:", signature)
+
+
+asyncio.run(main())
+```
+</Code>
+
+## Next steps
+
+- [Transfers and balances](/helpers): every helper, its parameters and errors.
+- [Wallets and seed phrases](/wallets): load keys safely.
+- [Anchor programs](/anchor): call a program from its IDL.
+- [Decoding transactions](/decode): explain what a transaction does.

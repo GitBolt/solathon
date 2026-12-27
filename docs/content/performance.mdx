@@ -1,40 +1,59 @@
 ---
 title: Performance & Benchmarks
-description: How Solathon 3 achieves 7x faster transaction serialization, 4.5M+ pubkey ops/sec, and 75,000+ tx/sec deserialization in 100% pure Python without Rust bindings.
+description: Measured latency of Solathon's keys, Base58, PDA derivation, transaction building and parsing, and Borsh, with the design choices behind the numbers and how to reproduce them.
 ---
 
 import { Code } from '../components/Code'
 
-# Performance & Pure-Python Architecture
+# Performance
 
-Solathon 3 was re-engineered from first principles to deliver peak throughput in **100% pure Python**, eliminating both legacy `solana-py` bottlenecks and heavy Rust/PyO3 FFI wrappers.
+Solathon is written in Python. Signing uses PyNaCl (libsodium); everything
+else, including Base58, program-derived addresses, message compilation and
+wire parsing, is Python code. A library written in Rust, such as `solders`, is
+faster at these operations. For most programs that is not the limit: one RPC
+round trip takes tens of milliseconds, about a hundred times longer than
+building and signing a transaction.
 
-## Measured Benchmarks
+## Measured
 
-Run on Apple Silicon with Python 3.13 (`python example/benchmark.py`):
+Apple M3, Python 3.13.5, Solathon 3.1.0, from `python example/benchmark.py`.
+Numbers vary with the machine and its load; run the script to get yours.
 
-| Operation | Latency (µs/op) | Throughput | Notes |
-| --- | ---: | ---: | --- |
-| `PublicKey(bytes)` | **0.22 µs** | 4,534,839 ops/s | 2.3× faster than Solathon v2 (`solders` wrapper) |
-| `str(PublicKey)` [cached] | **0.11 µs** | 9,089,773 ops/s | Lazy slot-cached Base58 string |
-| `bytes(PublicKey)` | **0.13 µs** | 7,679,337 ops/s | Zero-copy raw 32-byte slot read |
-| Base58 encode (32 bytes) | **3.38 µs** | 295,663 ops/s | 2.4× faster than `base58` package (base-58² lookup table) |
-| Base58 decode (32 bytes) | **4.46 µs** | 224,012 ops/s | 2.1× faster than `base58` package |
-| Pure-Python PDA (`find_program_address`) | **38.85 µs** | 25,740 ops/s | Binary Jacobi symbol Ed25519 check + SHA-256 state cloning |
-| Legacy TX build + sign + serialize | **277.45 µs** | 3,604 ops/s | **7.2× faster** than Solathon v2 (2,001 µs) |
-| Legacy TX `from_buffer` | **14.35 µs** | 69,681 ops/s | Cursor-based `shortvec` + zero-copy slicing |
-| v0 ALT TX `from_buffer` | **13.21 µs** | 75,694 ops/s | Direct binary wire decoding |
-| Borsh write + read roundtrip | **2.27 µs** | 440,203 ops/s | Precompiled `struct.Struct` codecs |
+| Operation | Time per call | Calls per second |
+| --- | ---: | ---: |
+| `PublicKey(bytes)` | 0.13 µs | 7,487,738 |
+| `str(PublicKey)` (cached) | 0.07 µs | 15,000,186 |
+| `bytes(PublicKey)` | 0.08 µs | 12,985,396 |
+| `PublicKey(str)` | 3.00 µs | 333,644 |
+| Base58 encode (32 bytes) | 1.97 µs | 506,552 |
+| Base58 decode (32 bytes) | 2.80 µs | 357,369 |
+| `find_program_address` | 22.76 µs | 43,941 |
+| Associated token address (Token-2022) | 21.73 µs | 46,016 |
+| Legacy transaction: build, sign, serialize | 178.62 µs | 5,598 |
+| Legacy transaction: `from_buffer` | 11.00 µs | 90,935 |
+| v0 transaction with lookup table: compile, sign, serialize | 186.84 µs | 5,352 |
+| v0 transaction: `from_buffer` | 8.69 µs | 115,114 |
+| v1 transaction: compile, sign, serialize | 184.58 µs | 5,418 |
+| Borsh write and read round trip | 1.64 µs | 611,352 |
 
-## Key Engineering Optimizations
+## Design choices behind the numbers
 
-1. **Zero FFI / Double-Conversion Overhead**: Solathon v2 converted Python objects into `solders` Rust structs and back on every compile, sign, and serialize call. Solathon 3 operates directly on compact `__slots__` objects and raw `bytes`.
-2. **No Base58 Round-Trips on Compiled Instructions**: Legacy `solana-py` encoded instruction bytes to Base58 inside `CompiledInstruction` only to decode them right back during serialization. Solathon 3 keeps raw wire bytes end-to-end.
-3. **Binary Jacobi Symbol for Ed25519 Curve Checks**: Checking whether a SHA-256 digest lies on Ed25519 via the binary Jacobi symbol takes **~35 µs** in pure Python (over 5× faster than modular exponentiation) and matches `curve25519-dalek` 100% identically.
-4. **O(1) Cursor-Based Shortvec Codec**: Replaces legacy O(n²) `list.pop(0)` decoding with offset-indexed `shortvec` decoding and precomputed 1-byte tables for lengths `0..127`.
-5. **Tuned HTTP/2 Connection Pooling & Compact JSON**: Pooled `httpx` connections with `separators=(",", ":")`, optional HTTP/2 multiplexing, ordered JSON-RPC batching, and multiplexed WebSocket PubSub over a single socket.
+1. **Raw bytes end to end.** Compiled instructions keep their wire bytes; nothing is encoded to Base58 and decoded again on the way to serialization.
+2. **`__slots__` objects.** Keys, messages and response models are compact slotted objects with cached string forms.
+3. **Jacobi symbol for the curve check.** Deciding whether a hash is a valid Ed25519 point, the core of PDA derivation, uses the binary Jacobi symbol instead of a modular exponentiation.
+4. **Cursor-based parsing.** Messages are decoded by offset, with a lookup table for one-byte compact lengths.
+5. **Connection reuse.** The clients pool `httpx` connections, send compact JSON, batch requests in order, and can use HTTP/2. WebSocket subscriptions share one socket.
 
-## Run Benchmarks Yourself
+## Reducing round trips
+
+The network dominates, so the larger wins come from fewer requests:
+
+- `get_multiple_accounts_batched` reads many accounts in few requests.
+- `AsyncClient` runs independent requests concurrently with `asyncio.gather`.
+- `Client(url, http2=True)` (with `solathon[http2]`) multiplexes requests over one connection.
+- `AsyncWebSocketClient` replaces polling with subscriptions.
+
+## Run the benchmark
 
 <Code>
 ```bash

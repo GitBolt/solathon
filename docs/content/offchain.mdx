@@ -1,0 +1,185 @@
+---
+title: Message signing and Sign In With Solana
+description: Verify wallet logins on a server with Sign In With Solana, check plain signMessage signatures, and sign or verify Solana CLI off-chain messages.
+---
+
+import { Callout } from 'nextra/components'
+import { Code } from '../components/Code'
+
+# Message signing and Sign In With Solana
+
+A wallet can prove who it is by signing a message. No transaction and no fee
+are involved. There are three cases:
+
+| Case | Use |
+| --- | --- |
+| Log a user in with their wallet | `verify_sign_in` |
+| Check what a wallet's `signMessage` returned | `verify_wallet_signature` |
+| Work with `solana sign-offchain-message` | `sign_offchain_message`, `verify_offchain_message` |
+
+## Sign In With Solana
+
+The server creates a request, the wallet signs it in the browser, and the
+server checks the answer.
+
+### Server side
+
+<Code>
+```python
+import secrets
+from datetime import UTC, datetime, timedelta
+
+from solathon import SignInInput, verify_sign_in
+
+pending: dict[str, SignInInput] = {}   # use your session store or database
+
+
+def start_login(session_id: str) -> dict:
+    now = datetime.now(UTC)
+    request = SignInInput(
+        domain="example.com",
+        statement="Log in to Example",
+        nonce=secrets.token_hex(16),
+        issued_at=now.isoformat(),
+        expiration_time=(now + timedelta(minutes=5)).isoformat(),
+    )
+    pending[session_id] = request
+    return request.to_dict()           # JSON for the browser
+
+
+def finish_login(session_id: str, message: bytes, signature: str, address: str) -> str:
+    request = pending.pop(session_id, None)      # one attempt per request
+    if request is None:
+        raise PermissionError("No login in progress")
+    result = verify_sign_in(request, message, signature, address)
+    if not result.ok:
+        raise PermissionError(result.detail)
+    return result.sign_in.address                # the verified wallet
+```
+</Code>
+
+<Callout type="warning">
+  Handling the nonce is your job. `verify_sign_in` checks that the message
+  carries the nonce of the request you pass in. It keeps no state, so it cannot
+  tell that a message was used before.
+
+  Create a fresh random nonce for every request. Load the request from your own
+  storage, never from the browser. Delete it once used, as `pop` does above. If
+  you keep it, the same signed message verifies again until it expires.
+</Callout>
+
+With several server processes, the store must be shared and removing the request
+must be atomic.
+
+### Browser side
+
+Pass the JSON to the wallet's `signIn`. Send back `signedMessage`, `signature`
+and the account's address. The signature may be raw bytes, base58 or base64.
+
+### What is checked
+
+`verify_sign_in` returns a `SignInResult`. It is truthy only on success.
+`result.reason` is one of:
+
+| Reason | Meaning |
+| --- | --- |
+| `invalid_signature` | Not signed by this key, or malformed. |
+| `malformed_message` | Not a Sign In With Solana message. |
+| `address_mismatch` | The message names another wallet. |
+| `domain_mismatch` | The message was made for another site. |
+| `field_mismatch` | Another field, such as the nonce, differs from the request. |
+| `invalid_time` | A time in the message cannot be read. |
+| `expired`, `not_yet_valid` | Outside the time limits. |
+
+`result.detail` is a sentence for your logs. It can quote text from the message.
+Trust `result.sign_in` only when `result.ok` is true.
+
+Leave `address` out of the request when the server does not know the wallet yet.
+The wallet fills it in. If you do set it, only that wallet is accepted.
+
+To prevent line-injection and ambiguous messages, `SignInInput`,
+`create_sign_in_message`, `parse_sign_in_message`, and `verify_sign_in` reject
+all line-break characters inside fields (`\r`, `\n`, and Unicode line/paragraph
+separators such as `\x85`, `\u2028`, and `\u2029`), reject statements that look
+like Sign In With Solana field lines (such as `"Nonce: ..."` or `"Resources:"`),
+reject empty `resources` entries or empty optional fields (pass `None` to omit;
+an empty `statement=""` is normalized to `None`), and verify that built messages
+round-trip back to the exact `SignInInput`.
+
+### Test it without a browser
+
+`create_sign_in_message` builds the text a wallet would sign:
+
+<Code>
+```python
+from dataclasses import replace
+
+from solathon import Keypair, create_sign_in_message
+
+wallet = Keypair()
+start_login("session-1")
+
+request = replace(pending["session-1"], address=str(wallet.public_key))
+text = create_sign_in_message(request)
+signature = str(wallet.sign_message(text))
+
+user = finish_login("session-1", text.encode(), signature, str(wallet.public_key))
+assert user == str(wallet.public_key)
+```
+</Code>
+
+## Plain wallet messages
+
+A wallet's `signMessage` signs the raw bytes and adds no prefix. Check it with
+`verify_wallet_signature`:
+
+<Code>
+```python
+from solathon import verify_wallet_signature
+
+message = "Confirm email change: 8f3a91bc"
+signature = str(wallet.sign_message(message))
+
+assert verify_wallet_signature(wallet.public_key, message, signature)
+assert not verify_wallet_signature(wallet.public_key, "another text", signature)
+```
+</Code>
+
+This proves only that the key signed this text at some time. For a login, use
+`verify_sign_in`, or put a fresh nonce in the text and accept it once.
+
+## Solana CLI off-chain messages
+
+`sign_offchain_message` gives the same signature as
+`solana sign-offchain-message`, and `verify_offchain_message` checks one:
+
+<Code>
+```python
+from solathon import sign_offchain_message, verify_offchain_message
+
+signature = sign_offchain_message(wallet, "hello")
+print(signature)    # base58
+
+assert verify_offchain_message(wallet.public_key, "hello", signature)
+```
+</Code>
+
+These messages are wrapped in an envelope before signing, so they are not
+interchangeable with plain wallet messages.
+
+There are three envelope layouts. Pass `layout=` to choose one, and use the same
+one on both sides:
+
+| Layout | Produced by |
+| --- | --- |
+| `"cli"` (default) | Solana CLI and the Rust `solana-offchain-message` crate |
+| `"v0"` | Version 0 of the specification, and `@solana/offchain-messages` |
+| `"v1"` | Version 1 of the specification, and `@solana/offchain-messages` |
+
+`"v0"` and `"v1"` name every account that must sign. By default that is the
+signing key alone. For several signers, pass the full `signers=` list and verify
+each signature separately.
+
+`solathon.offchain` also has `encode_offchain_message` and
+`decode_offchain_message` for the raw bytes, and `parse_sign_in_message` for
+sign-in text. Parsing proves nothing: use `verify_sign_in` to accept a login.

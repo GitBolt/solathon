@@ -22,6 +22,11 @@ class AsyncClient:
         clean_response: bool = True,
         timeout: float = 30.0,
         http_client: httpx.AsyncClient | None = None,
+        *,
+        headers: Mapping[str, str] | None = None,
+        http2: bool = False,
+        max_retries: int = 0,
+        retry_backoff: float = 0.25,
     ): ...
 ```
 </Code>
@@ -45,6 +50,22 @@ async def main() -> None:
 asyncio.run(main())
 ```
 </Code>
+
+## One-call helpers
+
+The high-level methods are the same as on `Client`, with `await`:
+
+<Code>
+```python
+async with AsyncClient("https://api.devnet.solana.com") as client:
+    print(await client.get_sol_balance(wallet.public_key))
+    signature = await client.transfer_sol(wallet, address, sol="0.01")
+```
+</Code>
+
+See [Transfers and balances](/helpers) for all of them. Cancelling a task while a
+transfer is in progress does not cancel the payment. Pass `on_signature` to keep
+the signature, as described in [Retry safety](/helpers#retry-safety).
 
 ## Parallel independent requests
 

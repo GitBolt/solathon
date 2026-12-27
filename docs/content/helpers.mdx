@@ -1,0 +1,419 @@
+---
+title: Transfers and balances
+description: Reference for the one-call client helpers that send SOL and tokens, create and mint tokens, land instructions, and read balances, with errors and retry safety.
+---
+
+import { Callout } from 'nextra/components'
+import { Code } from '../components/Code'
+
+# Transfers and balances
+
+These methods do a whole task in one call. They exist on `Client` and, with
+`await`, on `AsyncClient`.
+
+| Method | What it does | Returns |
+| --- | --- | --- |
+| [`transfer_sol`](#transfer_sol) | Send SOL | Signature (`str`) |
+| [`transfer_token`](#transfer_token) | Send an SPL Token or Token-2022 token | Signature (`str`) |
+| [`send_instructions`](#send_instructions) | Land any list of instructions | Signature (`str`) |
+| [`create_token`](#create_token) | Create a mint | `CreatedToken` |
+| [`mint_tokens`](#mint_tokens) | Mint supply to a wallet | Signature (`str`) |
+| [`airdrop`](#airdrop) | Get test SOL | Signature (`str`) |
+| [`get_sol_balance`](#get_sol_balance) | Read a SOL balance | `Decimal` |
+| [`get_token_balance`](#get_token_balance) | Read one token balance | `TokenBalance` |
+| [`get_token_balances`](#get_token_balances) | Read every token a wallet holds | `list[TokenBalance]` |
+
+The examples below assume this setup:
+
+<Code>
+```python
+from solathon import Client, Keypair
+
+wallet = Keypair.from_file("~/.config/solana/id.json")
+recipient = "B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai"
+client = Client("https://api.devnet.solana.com")
+```
+</Code>
+
+## Amounts and units
+
+The unit is always part of the keyword, so whole units and base units cannot be
+mixed up. Pass exactly one of the two.
+
+| | Whole units | Integer base units |
+| --- | --- | --- |
+| SOL | `sol="0.25"` | `lamports=250_000_000` |
+| Tokens | `amount="2.5"` | `base_units=2_500_000` (for 6 decimals) |
+
+Whole units accept `str`, `Decimal`, `int` or `float`. Strings and `Decimal`
+are exact. An amount with more decimal places than the unit has is refused, not
+rounded.
+
+Addresses are `PublicKey` objects or base58 strings.
+
+## Sending
+
+Every sending method does the same work:
+
+1. It fetches a recent blockhash and the block height at which that expires.
+2. It simulates the transaction. This sizes the compute-unit limit, and a
+   transaction that would fail raises `SimulationError` before anything is
+   signed.
+3. It adds a priority fee if you asked for one.
+4. It signs once, sends, and rebroadcasts the same signed bytes about every two
+   seconds until the signature reaches `commitment` or the blockhash expires.
+
+These options work the same way on every sending method:
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `priority_fee` | `None` | Price in micro-lamports per compute unit. `"auto"` uses the 75th percentile of recent fees on the accounts written. `None` adds no fee. |
+| `commitment` | `"confirmed"` | Level to wait for. `"finalized"` takes longer. |
+| `timeout` | `90.0` | Seconds allowed for the whole call. `None` waits until the blockhash expires. |
+
+### `transfer_sol`
+
+<Code>
+```python
+signature = client.transfer_sol(wallet, recipient, sol="0.01")
+signature = client.transfer_sol(
+    wallet,
+    recipient,
+    lamports=10_000_000,
+    memo="invoice 1042",
+    priority_fee="auto",
+)
+```
+</Code>
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `sender` | required | `Keypair` that pays and signs. |
+| `recipient` | required | Destination address. |
+| `sol` or `lamports` | one required | The amount. |
+| `memo` | `None` | Text recorded with the transfer. It also makes equal payments distinct. |
+| `on_signature` | `None` | Called with the signature before anything is sent. See [Retry safety](#retry-safety). |
+
+### `transfer_token`
+
+<Code>
+```python
+usdc_devnet = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
+
+signature = client.transfer_token(wallet, recipient, usdc_devnet, amount="2.5")
+```
+</Code>
+
+The mint's program (classic or Token-2022) and decimals are read from the chain.
+Both associated token accounts are derived. The sender's balance is checked
+before anything is signed.
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `sender` | required | `Keypair` that owns the tokens, pays and signs. |
+| `recipient` | required | The recipient's wallet address. An existing token account for the same mint also works. |
+| `mint` | required | The token's mint address. |
+| `amount` or `base_units` | one required | The amount that leaves the sender. |
+| `create_recipient_account` | `True` | Create the recipient's associated token account when it is missing. The sender pays its rent. |
+| `allow_owner_off_curve` | `False` | Allow a recipient that is a program-derived address. |
+| `memo` | `None` | Text recorded with the transfer. |
+| `on_signature` | `None` | Called with the signature before anything is sent. |
+
+It raises `ValueError`, before signing, for an unknown mint, an insufficient
+balance, a frozen or reassigned token account, a non-transferable mint, a mint
+with a transfer hook, or a recipient that is not a wallet.
+
+<Callout type="warning">
+  A Token-2022 mint with a transfer fee withholds the fee from the amount you
+  send, so the recipient gets less. Use
+  [`calculate_transfer_fee`](/tokens#token-2022-transfer-fees) to work out the
+  fee. Mints with the scaled UI amount or interest-bearing extension need
+  `base_units`, because a displayed amount is not simply base units divided by a
+  power of ten.
+</Callout>
+
+### `send_instructions`
+
+Use this for anything the other helpers do not cover.
+
+<Code>
+```python
+from solathon import create_memo, transfer
+
+signature = client.send_instructions(
+    [
+        create_memo("hello", [wallet.public_key]),
+        transfer(wallet.public_key, recipient, 10_000),
+    ],
+    [wallet],
+)
+```
+</Code>
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `instructions` | required | Instructions to run, in order. |
+| `signers` | required | Every keypair that must sign. The first one pays the fee. |
+| `fee_payer` | `None` | Keypair that pays fees, if it is not the first signer. |
+| `compute_unit_limit` | `"auto"` | `"auto"` simulates and adds 10%. An integer sets the limit. `None` uses the cluster default. |
+| `max_priority_fee` | `1_000_000` | Upper bound for `priority_fee="auto"`, in micro-lamports per compute unit. |
+| `lookup_tables` | `()` | Address lookup tables. When given, a v0 transaction is built instead of a legacy one. |
+| `skip_preflight` | `False` | Skip the node's own preflight simulation. |
+| `on_signature` | `None` | Called with the signature before anything is sent. |
+
+Compute Budget instructions that you include yourself are respected. Setting
+the same value in both places raises `ValueError`.
+
+### `create_token`
+
+<Code>
+```python
+plain = client.create_token(wallet, decimals=6)
+
+named = client.create_token(
+    wallet,
+    decimals=6,
+    name="Example",
+    symbol="EXM",
+    uri="https://example.com/token.json",
+)
+print(named.mint, named.program_id)
+```
+</Code>
+
+The first call makes a classic SPL token. A name and symbol, a transfer fee, or
+`token_2022=True` makes a Token-2022 token.
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `payer` | required | `Keypair` that pays rent and fees. |
+| `decimals` | required | Decimal places, 0 to 9. |
+| `mint` | random | `Keypair` whose address becomes the mint. |
+| `mint_authority` | `payer` | Who may mint. Must be a `Keypair` when `name` is given, because it signs. |
+| `freeze_authority` | `None` | Who may freeze accounts. |
+| `token_2022` | `False` | Use Token-2022 without extensions. |
+| `name`, `symbol`, `uri` | none | Metadata stored in the mint. `name` and `symbol` go together. |
+| `transfer_fee_basis_points` | `None` | Fee on every transfer. 100 is 1%. |
+| `max_transfer_fee` | `None` | Cap on that fee per transfer, in base units. Required with a fee. |
+| `priority_fee`, `commitment`, `timeout`, `on_signature` | | As in `send_instructions`. |
+
+The result is a `CreatedToken` with `mint`, `signature`, `decimals` and
+`program_id`.
+
+### `mint_tokens`
+
+<Code>
+```python
+client.mint_tokens(wallet, named.mint, amount="1000")
+client.mint_tokens(wallet, named.mint, recipient, base_units=5_000_000)
+```
+</Code>
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `authority` | required | The mint authority's `Keypair`. It also pays the fee. |
+| `mint` | required | The token's mint address. |
+| `recipient` | `authority` | Wallet that receives the tokens. |
+| `amount` or `base_units` | one required | How much to mint. |
+| `allow_owner_off_curve` | `False` | Allow a program-derived recipient. |
+| `memo` | `None` | Text recorded with the mint. It also makes equal mints distinct. |
+| `priority_fee`, `commitment`, `timeout`, `on_signature` | | As in `send_instructions`. |
+
+The recipient's token account is created when it does not exist. Minting from
+the wrong authority, or a mint whose authority was removed, raises `ValueError`.
+
+### `airdrop`
+
+<Code>
+```python
+client.airdrop(wallet.public_key, sol=1)
+```
+</Code>
+
+Works on devnet, testnet and local validators only. It waits until the funds
+arrive, unlike `request_airdrop`, which returns at once. The default `timeout`
+is 60 seconds. The public devnet faucet is rate limited and often refuses
+requests; [faucet.solana.com](https://faucet.solana.com) is the alternative.
+
+## Reading balances
+
+Balance helpers read at `confirmed` by default, so funds that arrived a second
+ago are included. Plain RPC methods such as `get_balance` use the node's
+default, `finalized`, unless you pass a `commitment`.
+
+### `get_sol_balance`
+
+<Code>
+```python
+client.get_sol_balance(wallet.public_key)   # for example Decimal('1.5')
+```
+</Code>
+
+`owner` may be a `PublicKey`, a base58 string or a `Keypair`. For integer
+lamports, use `get_balance`.
+
+### `get_token_balance`
+
+<Code>
+```python
+balance = client.get_token_balance(wallet.public_key, named.mint)
+
+balance.amount             # 1000000000, base units
+balance.ui_amount          # an exact Decimal, equal to 1000
+balance.ui_amount_string   # plain text for display
+```
+</Code>
+
+This reads the wallet's associated token account. A wallet without one gets a
+zero balance with `exists=False`, not an error.
+
+### `get_token_balances`
+
+<Code>
+```python
+for balance in client.get_token_balances(wallet.public_key):
+    print(balance.mint, balance.ui_amount_string)
+```
+</Code>
+
+It covers classic SPL Token and Token-2022. Pass `include_zero=True` to include
+empty accounts.
+
+<Callout type="info">
+  This uses `getTokenAccountsByOwner`. Validators running Agave 5.0 or newer no
+  longer serve that method. Use an RPC provider that does, or call
+  `get_token_balance` for the mints you know.
+</Callout>
+
+### `TokenBalance`
+
+| Attribute | Meaning |
+| --- | --- |
+| `mint`, `owner`, `token_account` | Addresses (`PublicKey`). |
+| `amount` | Balance in base units. This is the authoritative value. |
+| `decimals` | The mint's decimals. |
+| `ui_amount`, `ui_amount_string` | `amount / 10**decimals`. It does not apply interest or scaled-amount multipliers. |
+| `program_id` | `TOKEN_PROGRAM_ID` or `TOKEN_2022_PROGRAM_ID`. |
+| `exists` | `False` when the token account does not exist yet. |
+
+`to_dict()` returns a JSON-serializable form.
+
+## Errors
+
+All of these can be imported from `solathon`.
+
+| Error | Did it reach the chain? | What to do |
+| --- | --- | --- |
+| `ValueError`, `TypeError` | No. An input is wrong. Nothing was signed. | Fix the input. |
+| `SimulationError` | No. It would fail, so it was not submitted. | Read `error.err` and `error.logs`. |
+| `TransactionFailedError` | Yes, and it failed. The fee was charged and the state changes were rolled back. | Read `error.err`. |
+| `TransactionExpiredError` | Almost certainly not. The blockhash expired and the node has no record of it. | For a payment, look up `error.signature` once more, then send again. |
+| `TransactionOutcomeUnknownError` | Unknown. It was submitted and may still land. | Check `error.signature` first. Do not send a replacement yet. |
+
+`SimulationError` is an `RPCRequestError`. The other three are
+`TransactionStatusError`, which is also an `RPCRequestError` and always has a
+`signature`.
+
+A plain `RPCRequestError` means that the node rejected a request, or that
+preparing the transaction failed. A network failure before the transaction is
+submitted, such as an unreachable node, raises the `httpx` error. After
+submission, network failures are retried and end in
+`TransactionOutcomeUnknownError` if they persist.
+
+## Retry safety
+
+**One call can pay at most once.** A call signs one transaction and only ever
+rebroadcasts those same bytes. The cluster runs a given transaction once, so
+rebroadcasting cannot pay twice.
+
+**Calling again is a new payment.** A second call takes a new blockhash and
+signs a new transaction. Before you retry, use the errors table to decide
+whether the first one could still land.
+
+**Check an unknown outcome like this:**
+
+<Code>
+```python
+from solathon import TransactionOutcomeUnknownError
+
+try:
+    signature = client.transfer_sol(wallet, recipient, sol="0.01")
+except TransactionOutcomeUnknownError as error:
+    # Read the height first, so nothing can land between the two checks.
+    height = client.get_block_height("finalized")
+    [status] = client.get_signature_statuses(
+        [error.signature], search_transaction_history=True
+    )
+    if status is not None:
+        print("Found:", status.confirmation_status, status.err)
+    elif height > error.last_valid_block_height:
+        print("Expired without landing.")
+    else:
+        print("It may still land. Wait, then check again.")
+```
+</Code>
+
+"Found" means the transaction is in a block. If `status.err` is `None`, it
+succeeded, so do not pay again.
+
+**Persist the signature before sending.** If the process crashes or the task is
+cancelled in the middle of a call, no exception carries the signature to you.
+`on_signature` runs after signing and before anything is sent:
+
+<Code>
+```python
+from pathlib import Path
+
+
+def remember(signature: str) -> None:
+    Path("payment-1042.sig").write_text(signature)
+
+
+client.transfer_sol(
+    wallet, recipient, sol="0.01", memo="invoice 1042", on_signature=remember
+)
+```
+</Code>
+
+After a restart, look up the stored signature before you pay again. If
+`on_signature` raises, nothing is sent. Every helper that sends a transaction
+accepts it: `transfer_sol`, `transfer_token`, `send_instructions`,
+`create_token` and `mint_tokens`.
+
+**Identical calls can collapse into one.** Two calls with the same instructions
+and the same blockhash produce the same transaction, which the cluster runs
+once. Both calls then return the same signature. This can happen when equal
+payments are made at nearly the same time. Give each payment its own `memo` to
+keep them distinct:
+
+<Code>
+```python
+for order in ("order-1", "order-2"):
+    client.transfer_sol(wallet, recipient, sol="0.01", memo=order)
+```
+</Code>
+
+## Async
+
+The names, parameters and errors are the same on `AsyncClient`:
+
+<Code>
+```python
+import asyncio
+
+from solathon import AsyncClient
+
+
+async def main() -> None:
+    async with AsyncClient("https://api.devnet.solana.com") as client:
+        sol, tokens = await asyncio.gather(
+            client.get_sol_balance(wallet.public_key),
+            client.get_token_balances(wallet.public_key),
+        )
+        print(sol, [token.ui_amount_string for token in tokens])
+        print(await client.transfer_sol(wallet, recipient, sol="0.01"))
+
+
+asyncio.run(main())
+```
+</Code>

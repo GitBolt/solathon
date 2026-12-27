@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, Inexact, InvalidOperation, localcontext
 from typing import Any
 
 from nacl.signing import VerifyKey
@@ -9,6 +9,7 @@ from nacl.signing import VerifyKey
 from solathon.core.types import Commitment, RPCResponse
 
 from .publickey import PublicKey
+from .signature import _message_bytes
 
 
 class RPCRequestError(Exception):
@@ -61,6 +62,8 @@ def unwrap_rpc_response(response: RPCResponse) -> Any:
         )
     error = response.get("error")
     if error:
+        if not isinstance(error, dict):
+            raise RPCRequestError(f"RPC Error: {error}", response=response, error=error)
         raise RPCRequestError(
             f"RPC Error {error.get('code')}: {error.get('message')}",
             code=error.get("code"),
@@ -88,7 +91,9 @@ def lamport_to_sol_decimal(lamports: int) -> Decimal:
         raise TypeError("Lamports must be an integer")
     if not 0 <= lamports <= MAX_LAMPORTS:
         raise ValueError("Lamports must fit in an unsigned 64-bit integer")
-    return Decimal(lamports) / Decimal(LAMPORT_PER_SOL)
+    # Use a private context: the caller's precision may be too low for a u64.
+    with localcontext(Context(prec=28)):
+        return Decimal(lamports) / Decimal(LAMPORT_PER_SOL)
 
 
 def sol_to_lamport(sol: Decimal | float | int | str) -> int:
@@ -100,11 +105,21 @@ def sol_to_lamport(sol: Decimal | float | int | str) -> int:
         raise TypeError("SOL amount must be numeric") from error
     if not amount.is_finite():
         raise ValueError("SOL amount must be finite")
-    lamports = amount * LAMPORT_PER_SOL
-    if lamports != lamports.to_integral_value():
+    if not 0 <= amount <= MAX_LAMPORTS:
+        raise ValueError("SOL amount must fit in an unsigned 64-bit lamport value")
+    # Any amount this context would have to round has digits below one lamport.
+    context = Context(prec=60)
+    context.traps[Inexact] = True
+    try:
+        with localcontext(context):
+            lamports = amount * LAMPORT_PER_SOL
+            is_integral = lamports == lamports.to_integral_value()
+    except Inexact:
+        is_integral = False
+    if not is_integral:
         raise ValueError("SOL amount cannot contain fractional lamports")
     value = int(lamports)
-    if not 0 <= value <= MAX_LAMPORTS:
+    if value > MAX_LAMPORTS:
         raise ValueError("SOL amount must fit in an unsigned 64-bit lamport value")
     return value
 
@@ -114,18 +129,17 @@ def verify_signature(
     signature: bytes | bytearray | Sequence[int],
     message: bytes | str | None = None,
 ) -> None:
+    if isinstance(signature, int):
+        raise TypeError("Signature cannot be an integer")
     if isinstance(public_key, str):
         public_key = PublicKey(public_key)
 
     if message is None:
         message = public_key.base58_encode()
 
-    if isinstance(message, str):
-        message = bytes(message, encoding="utf8")
-
     bytes_pk = bytes(public_key)
     vk = VerifyKey(bytes_pk)
-    vk.verify(message, bytes(signature))
+    vk.verify(_message_bytes(message), bytes(signature))
 
 
 def clean_response(response: RPCResponse) -> Any:

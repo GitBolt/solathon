@@ -1,0 +1,318 @@
+---
+title: Anchor programs
+description: Call any Anchor program from its IDL. Build instructions with automatic account and PDA resolution, and decode accounts, instructions, events and errors.
+---
+
+import { Callout } from 'nextra/components'
+import { Code } from '../components/Code'
+
+# Anchor programs
+
+`Program` reads an Anchor IDL and gives you instruction builders and decoders
+for that program. It accepts the Anchor 0.30+ IDL format and the older one.
+Malformed IDLs (such as missing names or types, non-boolean account flags like
+`writable`/`signer`/`optional`, contradictory legacy vs modern flags, or
+unbounded or zero-width fixed array definitions) raise `ValueError`.
+
+## Load a program
+
+From the IDL that the program published on chain:
+
+<Code>
+```python
+from solathon import Client, Program
+
+with Client("https://api.mainnet-beta.solana.com") as client:
+    program = Program.fetch(client, "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P")
+
+print(program.name, len(program.idl["instructions"]))
+```
+</Code>
+
+`Program.fetch` raises `ValueError` when the program has not published an IDL.
+`solathon.anchor.fetch_idl(client, program_id)` returns the IDL as a dict, or
+`None`. Both look in the Program Metadata program first, then in the legacy
+Anchor IDL account.
+
+From a file, a JSON string or a dict:
+
+<Code>
+```python
+from solathon import Program
+
+program = Program("counter.json")
+```
+</Code>
+
+Older IDLs often have no address. Pass it as the second argument:
+`Program(idl, program_id)`.
+
+The rest of this page uses this small counter program, saved as `counter.json`:
+
+<Code>
+```json
+{
+  "address": "Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS",
+  "metadata": { "name": "counter", "version": "0.1.0", "spec": "0.1.0" },
+  "instructions": [
+    {
+      "name": "increment",
+      "discriminator": [11, 18, 104, 9, 104, 174, 59, 33],
+      "accounts": [
+        {
+          "name": "counter",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              { "kind": "const", "value": [99, 111, 117, 110, 116, 101, 114] },
+              { "kind": "account", "path": "authority" }
+            ]
+          }
+        },
+        { "name": "authority", "signer": true },
+        { "name": "system_program", "address": "11111111111111111111111111111111" }
+      ],
+      "args": [{ "name": "amount", "type": "u64" }]
+    }
+  ],
+  "accounts": [
+    { "name": "Counter", "discriminator": [255, 176, 4, 245, 188, 253, 124, 25] }
+  ],
+  "events": [
+    { "name": "Incremented", "discriminator": [1, 2, 3, 4, 5, 6, 7, 8] }
+  ],
+  "errors": [
+    { "code": 6000, "name": "Unauthorized", "msg": "You are not the owner" }
+  ],
+  "types": [
+    {
+      "name": "Counter",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          { "name": "authority", "type": "pubkey" },
+          { "name": "count", "type": "u64" }
+        ]
+      }
+    },
+    {
+      "name": "Incremented",
+      "type": { "kind": "struct", "fields": [{ "name": "count", "type": "u64" }] }
+    }
+  ]
+}
+```
+</Code>
+
+## Build an instruction
+
+<Code>
+```python
+from solathon import Keypair
+
+wallet = Keypair.from_file("~/.config/solana/id.json")
+
+ix = program.instruction(
+    "increment",
+    args={"amount": 5},
+    accounts={"authority": wallet.public_key},
+)
+
+for meta in ix.keys:
+    print(meta.public_key, meta.is_signer, meta.is_writable)
+```
+</Code>
+
+The result is a normal `Instruction`. Only `authority` was passed: the `counter`
+address was derived from its seeds, and `system_program` has a fixed address.
+
+These accounts are filled in when you leave them out:
+
+- accounts with a fixed address in the IDL
+- PDAs whose seeds come from constants, arguments (including `bytes`, `string`, `Vec<u8>`, `[u8; N]`, `pubkey`, and integers), or other accounts
+- the `event_authority` and `program` pair that `emit_cpi!` adds
+- in legacy IDLs: `system_program`, `token_program` (the original one, not
+  Token-2022), `associated_token_program`, `rent` and `clock`
+
+An address you pass always wins. Signers are never filled in, and optional
+accounts may be left out. Missing or misspelled names raise a `ValueError` that
+lists the expected ones.
+
+For a nested account group, pass a nested dict:
+`accounts={"group": {"vault": key}}`. For accounts the IDL does not name, pass
+`remaining_accounts=[AccountMeta(...)]`.
+
+## Send it
+
+<Code>
+```python
+from solathon import RPCRequestError
+
+client = Client("https://api.devnet.solana.com")
+try:
+    signature = client.send_instructions([ix], [wallet])
+except RPCRequestError as error:
+    print(program.parse_error(error) or error)
+```
+</Code>
+
+`send_instructions` simulates first, so most program errors arrive before
+anything is sent. See [Transfers and balances](/helpers#send_instructions).
+
+## Explain an error
+
+`parse_error` accepts the exception, a `simulate_transaction` result, a
+transaction's `meta.err`, or a list of log lines. It returns `None` when there is
+no custom error code, or when the runtime logs show that another program failed.
+Program-emitted lines (`Program log:`, `Program data:`, and `Program return:`)
+are ignored during error attribution so arbitrary program log text cannot
+impersonate a failure from another program.
+
+<Code>
+```python
+program.parse_error({"InstructionError": [0, {"Custom": 6000}]})
+# ErrorInfo(code=6000, name='Unauthorized', message='You are not the owner')
+
+program.error(2006).name    # 'ConstraintSeeds', one of Anchor's own errors
+```
+</Code>
+
+<Callout type="info">
+  Without logs, `parse_error` assumes the code came from this program. Pass the
+  exception or the logs when the transaction calls several programs.
+</Callout>
+
+## Read accounts
+
+<Code>
+```python
+counter = ix.keys[0].public_key
+
+state = program.fetch_account(client, "Counter", counter)
+print(state["authority"], state["count"])
+```
+</Code>
+
+The result is a dict with snake_case keys. `fetch_account` raises `ValueError`
+when the account does not exist, belongs to another program, or has another
+type. It reads at `confirmed`, so a change you made a moment ago is visible.
+Pass `commitment="finalized"` to wait for finality. To decode data you already
+have, use `decode_account`:
+
+<Code>
+```python
+info = client.get_account_info(counter, commitment="confirmed")
+state = program.decode_account("Counter", info.decoded_data)
+```
+</Code>
+
+To list every account of one type, filter by its discriminator:
+
+<Code>
+```python
+accounts = client.get_program_accounts(
+    program.program_id, filters=[program.account_filter("Counter")]
+)
+```
+</Code>
+
+Validators running Agave 5.0 or newer no longer serve `getProgramAccounts`. Use
+an RPC provider that does.
+
+With raw bytes, use `decode_account(name, data)`, or `decode_account_any(data)`
+to pick the type by its discriminator:
+
+<Code>
+```python
+data = program.encode_account("Counter", {"authority": wallet.public_key, "count": 5})
+
+name, state = program.decode_account_any(data)
+print(name, state["count"], program.account_size("Counter"))   # Counter 5 48
+```
+</Code>
+
+## Read events
+
+`decode_events` reads the `emit!` events from a transaction's logs. Events that
+other programs logged in the same transaction are skipped.
+
+<Code>
+```python
+result = client.get_transaction(signature, commitment="confirmed")
+
+for event in program.decode_events(result.meta.log_messages):
+    print(event.name, event.data)
+```
+</Code>
+
+`emit_cpi!` events are not in the logs. They are the data of an inner
+instruction that the program sends to itself. Decode that data with
+`program.decode_event(data)`.
+
+## Decode an instruction
+
+<Code>
+```python
+name, args = program.decode_instruction(ix.data)
+print(name, args)    # increment {'amount': 5}
+```
+</Code>
+
+## How types map to Python
+
+| IDL type | Python value |
+| --- | --- |
+| integers | `int`, range checked |
+| `f32`, `f64` | `float` |
+| `bool`, `string` | `bool`, `str` |
+| `pubkey` | `PublicKey`. Base58 text also works as input. |
+| `bytes`, `[u8; N]` | `bytes`. A list of integers also works as input. |
+| `option<T>` | `None` or the value |
+| `option<option<T>>` | `None` or `Some(value)` from `solathon.anchor` (supports `Some(None)` and deeper nesting) |
+| `vec`, other arrays | `list` |
+| struct | `dict` with snake_case keys |
+| tuple struct | `list` |
+| enum, unit variant | `"Variant"` |
+| enum, struct variant | `{"Variant": {"field": value}}` |
+| enum, tuple variant | `{"Variant": [value, ...]}` |
+
+For nested options such as `Option<Option<u8>>` (including through a type alias),
+import `Some` from `solathon.anchor` to distinguish an outer `None` from
+`Some(None)`:
+
+<Code>
+```python
+from solathon.anchor import Some
+
+# Outer None -> None; outer Some wrapping inner None -> Some(None); present -> Some(42)
+encoded = program.encode_account("Box", {"value": Some(None)})
+```
+</Code>
+
+Some zero-copy accounts do not describe their memory layout well enough in the
+IDL. Decoding one raises `NotImplementedError`.
+
+## Async
+
+`Program.fetch_async`, `program.fetch_account_async` and
+`solathon.anchor.fetch_idl_async` take an `AsyncClient`. Everything else works
+offline and needs no `await`.
+
+<Code>
+```python
+import asyncio
+
+from solathon import AsyncClient, Program
+
+
+async def main() -> None:
+    async with AsyncClient("https://api.mainnet-beta.solana.com") as client:
+        program = await Program.fetch_async(
+            client, "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        )
+        print(program.name)
+
+
+asyncio.run(main())
+```
+</Code>

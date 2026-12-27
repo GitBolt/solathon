@@ -1,0 +1,193 @@
+---
+title: Wallets and seed phrases
+description: Load a Solana wallet from a file, an environment variable, raw bytes, or a seed phrase, and pick the derivation path that matches Phantom, Solflare or the Solana CLI.
+---
+
+import { Callout } from 'nextra/components'
+import { Code } from '../components/Code'
+
+# Wallets and seed phrases
+
+A wallet in Solathon is a [`Keypair`](/models/keypair). This page covers the
+ways to load one.
+
+| You have | Use |
+| --- | --- |
+| A Solana CLI keypair file | `Keypair.from_file(path)` |
+| An environment variable | `Keypair.from_env(name)` |
+| A base58 secret key, such as a Phantom export | `Keypair.from_base58_string(text)` |
+| 64 secret-key bytes, or a 32-byte seed | `Keypair.from_bytes(raw)` |
+| A seed phrase from a wallet app | `Keypair.from_mnemonic(phrase)` |
+| A seed phrase printed by `solana-keygen new` | `Keypair.from_seed_phrase_and_passphrase(phrase)` |
+
+## From an environment variable
+
+This is the usual choice for servers and scripts, because the secret stays out
+of the source code.
+
+<Code>
+```python
+from solathon import Keypair
+
+wallet = Keypair.from_env()                       # reads SOLANA_PRIVATE_KEY
+payer = Keypair.from_env("SOLANA_PRIVATE_KEY")    # or name the variable
+```
+</Code>
+
+The variable may hold any of these:
+
+- a base58 secret key, which is what Phantom exports
+- a JSON byte array, which is the Solana CLI format
+- the path of a keypair JSON file (`~` is expanded)
+
+A missing variable raises `KeyError`. A value that is none of the above raises
+`ValueError`. The error message never contains the value.
+
+<Callout type="warning">
+  Set the variable from a secret manager or an untracked `.env` file. Solathon
+  does not read `.env` files itself. Do not type the key into a shell command,
+  where it stays in the shell history.
+</Callout>
+
+## From a file
+
+<Code>
+```python
+wallet = Keypair.from_file("~/.config/solana/id.json")
+```
+</Code>
+
+The file must hold a JSON byte array, as written by `solana-keygen new`. To
+write one, save `keypair.to_json()` and restrict who can read it:
+
+<Code>
+```python
+import os
+
+wallet = Keypair()
+descriptor = os.open("my-wallet.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(descriptor, "w") as file:
+    file.write(wallet.to_json())
+```
+</Code>
+
+`O_EXCL` makes this fail if the file exists, so it cannot overwrite another
+wallet.
+
+## From bytes or base58
+
+<Code>
+```python
+secret = wallet.to_base58_string()
+raw = bytes(wallet)
+
+assert Keypair.from_base58_string(secret) == wallet
+assert Keypair.from_bytes(raw) == wallet
+assert Keypair.from_seed(wallet.secret()) == wallet
+```
+</Code>
+
+`from_bytes` takes 64 secret-key bytes or a 32-byte seed. It is the same as
+`from_private_key`.
+
+## Seed phrases
+
+Create a new phrase and the wallet it controls:
+
+<Code>
+```python
+from solathon import Keypair, generate_mnemonic
+
+phrase = generate_mnemonic()          # 12 words. Pass 24 for a longer one.
+wallet = Keypair.from_mnemonic(phrase)
+```
+</Code>
+
+Restore a wallet from a phrase, including its further accounts:
+
+<Code>
+```python
+phrase = (
+    "abandon abandon abandon abandon abandon abandon "
+    "abandon abandon abandon abandon abandon about"
+)
+
+first = Keypair.from_mnemonic(phrase)
+second = Keypair.from_mnemonic(phrase, account=1)
+
+print(first.public_key)    # HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk
+print(second.public_key)   # Hh8QwFUA6MtVu1qAoq12ucvFHNwCcVTV7hpWjeY1Hztb
+```
+</Code>
+
+<Callout type="error">
+  The phrase above is a public test vector. Never send funds to it. A real
+  phrase is as sensitive as a private key: it controls every account derived
+  from it.
+</Callout>
+
+`from_mnemonic` accepts 12, 15, 18, 21 or 24 English words. It checks the words
+and the checksum, so a typo raises `ValueError` instead of opening an empty
+wallet. To check a phrase without deriving a key:
+
+<Code>
+```python
+from solathon import is_valid_mnemonic
+
+if not is_valid_mnemonic(phrase):
+    raise SystemExit("That is not a valid seed phrase.")
+```
+</Code>
+
+If the wallet has a BIP-39 passphrase (sometimes called the 25th word), pass it
+as the second argument. A different passphrase gives a different wallet and no
+error.
+
+## Which derivation path?
+
+One phrase leads to many addresses. The path decides which one. If you get an
+address you do not recognize, the path is the usual reason.
+
+| Path | Used by | Call |
+| --- | --- | --- |
+| `m/44'/501'/{n}'/0'` | Phantom, Solflare, Backpack, Ledger Live | `Keypair.from_mnemonic(phrase, account=n)` |
+| `m/44'/501'/{n}'` | Older Ledger and Sollet setups | `Keypair.from_mnemonic(phrase, path="m/44'/501'/0'")` |
+| `m/44'/501'` | Solana CLI `prompt://` without a `?key=` | `Keypair.from_mnemonic(phrase, path="m/44'/501'")` |
+| No derivation | `solana-keygen new` and `solana-keygen recover` | `Keypair.from_seed_phrase_and_passphrase(phrase)` |
+
+<Code>
+```python
+older = Keypair.from_mnemonic(phrase, path="m/44'/501'/0'")
+prompt = Keypair.from_mnemonic(phrase, path="m/44'/501'")
+cli = Keypair.from_seed_phrase_and_passphrase(phrase)
+
+print(older.public_key)    # GjJyeC1r2RgkuoCWMyPYkCWSGSGLcz266EaAkLA27AhL
+print(prompt.public_key)   # D2PPQSYFe83nDzk96FqGumVU8JA7J8vj2Rhjc2oXzEi5
+print(cli.public_key)      # EHqmfkN89RJ7Y33CXM6uCzhVeuywHoJXZZLszBHHZy7o
+```
+</Code>
+
+Every level is derived hardened, because Ed25519 has no other kind. A path
+without the `'` marks gives the same key.
+
+<Callout type="info">
+  `from_seed_phrase_and_passphrase` uses the text exactly as given and does not
+  check it, like the Solana CLI. An extra space or a typo gives a different key
+  and no error. Compare the resulting address with the one you expect.
+</Callout>
+
+## Lower-level functions
+
+`solathon.mnemonic` has the individual steps: `mnemonic_to_seed`,
+`derive_ed25519_seed`, `derivation_path`, `entropy_to_mnemonic` and
+`mnemonic_to_entropy`.
+
+<Code>
+```python
+from solathon.mnemonic import derivation_path, derive_ed25519_seed, mnemonic_to_seed
+
+seed = mnemonic_to_seed(phrase)
+key = derive_ed25519_seed(seed, derivation_path(account=1))
+assert Keypair.from_seed(key) == Keypair.from_mnemonic(phrase, account=1)
+```
+</Code>

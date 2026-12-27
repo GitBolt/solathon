@@ -1,6 +1,6 @@
 ---
 title: Solathon
-description: A fast, pure-Python Solana SDK with HTTP/2 JSON-RPC, multiplexed WebSocket PubSub, v0 and v1 transactions, SPL Token and Token-2022 extensions, Address Lookup Tables, Stake, Borsh, and Solana Pay.
+description: A Python SDK for Solana. Send SOL and tokens, read balances, call Anchor programs, decode transactions, and verify wallet logins, with sync and async clients.
 ---
 
 import { Code } from '../components/Code'
@@ -8,11 +8,26 @@ import { Code } from '../components/Code'
 <div className="solathon-hero">
   <h1 className="solathon-title">Solathon</h1>
   <p className="solathon-intro">
-    A fast, pure-Python Solana SDK for Python 3.11+. Zero Rust bindings, matching
-    synchronous and asynchronous HTTP RPC clients, multiplexed WebSocket PubSub,
-    v0 and v1 transactions, and complete SPL Token and Token-2022 support.
+    Solathon is a Python SDK for Solana: it sends SOL and tokens, reads
+    balances, calls programs, and builds and decodes transactions. It is a
+    pure-Python package for Python 3.11+, no Rust toolchain needed, with
+    matching sync and async clients.
   </p>
 </div>
+
+<Code>
+```python
+from solathon import Client, Keypair
+
+wallet = Keypair.from_file("~/.config/solana/id.json")
+recipient = "B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai"
+
+with Client("https://api.devnet.solana.com") as client:
+    print(client.get_sol_balance(wallet.public_key), "SOL")
+    signature = client.transfer_sol(wallet, recipient, sol="0.01")
+    print("Confirmed:", signature)
+```
+</Code>
 
 ## Installation
 
@@ -30,13 +45,30 @@ pip install "solathon[http2,qr]"
 ```
 </Code>
 
+## Where to go next
+
+| You want to | Read |
+| --- | --- |
+| Get started from nothing | [Quickstart](/quickstart) |
+| Send SOL or tokens, create a token, read balances | [Transfers and balances](/helpers) |
+| Load a key from a file, the environment or a seed phrase | [Wallets and seed phrases](/wallets) |
+| Call any RPC method | [Client](/clients/client) and [AsyncClient](/clients/client_async) |
+| Stream slots, accounts and logs | [WebSocket PubSub](/clients/websocket) |
+| Build token instructions yourself | [SPL Token and Token-2022](/tokens) |
+| Use stake, lookup tables or nonces | [Native programs](/programs) |
+| Call an Anchor program from its IDL | [Anchor programs](/anchor) |
+| Explain what a transaction does | [Decoding transactions](/decode) |
+| Log users in with their wallet | [Message signing and Sign In With Solana](/offchain) |
+| Take payments | [Solana Pay](/solana-pay) and [x402](/x402) |
+| Give an AI agent Solana tools | [AI agents and MCP](/agents) |
+| Move code from another library | [Coming from solana-py or solders](/migrate) |
+
 ## Overview
 
-- **Pure Python**: Universal `py3-none-any` wheels with no Rust toolchain or `solders` dependency.
-- **Sync, async, and WebSockets**: Matching `Client` and `AsyncClient` HTTP interfaces with pooling, batching, and retries, plus multiplexed `AsyncWebSocketClient` PubSub subscriptions.
-- **Transactions**: Legacy, v0 with full Address Lookup Table support, durable nonces, and forward-compatible SIMD-0385 v1.
-- **Tokens and programs**: Classic SPL Token, Token-2022 extensions (TransferFee, MetadataPointer, native TokenMetadata, MemoTransfer, Pausable, and more), Native Stake, Compute Budget, Memo, and Borsh/Anchor utilities.
-- **Solana Pay**: Spec-compliant URL encoding, parsing, transfer creation, transaction-request fetching, and on-chain validation.
+- **Install**: One universal `py3-none-any` wheel. The dependencies are `httpx`, `websockets` and `pynacl`, which ships compiled wheels.
+- **Clients**: `Client` and `AsyncClient` have the same methods, with connection pooling, batching and optional retries. `AsyncWebSocketClient` runs many subscriptions over one connection.
+- **Transactions**: Legacy, v0 with Address Lookup Tables, v1 (SIMD-0385, live on mainnet), and durable nonces.
+- **Programs**: System, SPL Token, Token-2022 and its extensions, Stake, Address Lookup Table, Compute Budget and Memo, plus Anchor programs through their IDL.
 
 ## Query an account
 
@@ -54,40 +86,32 @@ print(f"Balance: {balance} lamports | Priority fee: {fee} micro-lamports/CU")
 ```
 </Code>
 
-## Send and confirm a transfer
+## Send your own instructions
+
+`send_instructions` simulates, signs, sends and confirms any list of instructions:
 
 <Code>
 ```python
-from solathon import Client, Keypair, PublicKey, Transaction
-from solathon.core.compute_budget import (
-    set_compute_unit_limit,
-    set_compute_unit_price,
-)
-from solathon.core.instructions import create_memo, transfer
+from solathon import Client, Keypair, create_memo, transfer
 
 sender = Keypair.from_file("~/.config/solana/id.json")
-recipient = PublicKey("B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai")
+recipient = "B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai"
 
 with Client("https://api.devnet.solana.com") as client:
-    tx = Transaction(
-        fee_payer=sender.public_key,
-        signers=[sender],
-        instructions=[
-            set_compute_unit_limit(50_000),
-            set_compute_unit_price(client.estimate_priority_fee(percentile=75)),
-            create_memo("sent-with-solathon-3", [sender.public_key]),
+    signature = client.send_instructions(
+        [
+            create_memo("sent-with-solathon", [sender.public_key]),
             transfer(sender.public_key, recipient, 10_000),
         ],
-    )
-    signature = client.send_and_confirm_transaction(
-        tx,
-        commitment="confirmed",
-        options={"preflightCommitment": "confirmed"},
+        [sender],
+        priority_fee="auto",
     )
 
 print("Confirmed:", signature)
 ```
 </Code>
+
+To control every step, build a [`Transaction`](/models/transaction/transaction) or a [versioned transaction](/models/versioned-transactions).
 
 ## Subscribe over WebSockets
 

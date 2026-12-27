@@ -10,6 +10,8 @@ from .base58 import b58decode, b58encode_str
 
 PUBLIC_KEY_LENGTH = 32
 SHORTVEC_MAX_U16 = 0xFFFF
+# A legacy or v0 transaction, signatures included, must fit in one packet.
+_MAX_MESSAGE_SIZE = 1232
 
 # Precomputed 1-byte shortvec encodings for lengths 0..127 (99% of all Solana vectors).
 _SHORTVEC_SINGLE: tuple[bytes, ...] = tuple(bytes((i,)) for i in range(128))
@@ -150,15 +152,15 @@ class Message:
         if h.num_required_signatures + h.num_readonly_unsigned_accounts > num_keys:
             raise ValueError("Message header account counts exceed account_keys length")
         if h.num_readonly_signed_accounts >= h.num_required_signatures:
-            if h.num_required_signatures > 0:
-                raise ValueError("Fee payer must be a writable signer")
-            if h.num_readonly_signed_accounts > 0:
-                raise ValueError("num_readonly_signed_accounts exceeds signers")
+            raise ValueError("Fee payer must be a writable signer")
+        signer_keys = self.account_keys[: h.num_required_signatures]
+        if len(set(signer_keys)) != len(signer_keys):
+            raise ValueError("Message contains duplicate required signers")
 
         for ix in self.instructions:
             if not (0 <= ix.program_id_index < num_keys):
                 raise ValueError("Instruction program_id_index is out of bounds")
-            if ix.program_id_index == 0 and h.num_required_signatures > 0:
+            if ix.program_id_index == 0:
                 raise ValueError("Fee payer cannot be invoked as a program")
             for acct_idx in ix.accounts:
                 if not (0 <= acct_idx < num_keys):
@@ -329,6 +331,8 @@ class Message:
             raise TypeError("Message buffer must be bytes")
         if not buffer:
             raise ValueError("Message buffer is empty")
+        if len(buffer) > _MAX_MESSAGE_SIZE:
+            raise ValueError(f"Message exceeds the {_MAX_MESSAGE_SIZE}-byte limit")
         message, end_offset = cls._from_buffer_at(buffer, 0, sanitize=True)
         if end_offset != len(buffer):
             raise ValueError("Trailing bytes after legacy message")

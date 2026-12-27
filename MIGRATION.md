@@ -1,8 +1,65 @@
-# Migrating from Solathon 1.x to 2.0
+# Upgrading Solathon
 
-Solathon 2 is a correctness-focused release. Most ordinary RPC calls keep their existing names, but key handling, transaction validation, dependency boundaries, and payment parsing are stricter. Review signing and Solana Pay code instead of treating this as a drop-in dependency bump.
+- [3.0 to 3.1](#30-to-31): additive, with a few stricter behaviours.
+- [2.x to 3.0](#2x-to-30): the `solders` dependency is gone.
+- [1.x to 2.0](#1x-to-20-historical): historical notes for the 2.x line.
 
-## Runtime and installation
+Coming from `solana-py`, `solders` or `anchorpy` instead? See the [migration guide in the docs](https://solathon.vercel.app/migrate).
+
+## 3.0 to 3.1
+
+```bash
+python -m pip install --upgrade "solathon>=3.1,<4"
+```
+
+3.1 adds features and does not rename or remove public names. Review these behaviour changes:
+
+| Area | 3.0 | 3.1 | What to do |
+| --- | --- | --- | --- |
+| `get_block`, `get_transaction`, `block_subscribe`, Solana Pay validation | `max_supported_transaction_version` defaulted to 0 | Defaults to 1, because mainnet blocks now contain v1 transactions | Nothing, unless your code assumed every transaction is legacy or v0: handle `version == 1` |
+| `send_and_confirm_transaction` errors | Plain `RPCRequestError` | `TransactionStatusError` (a subclass) with `.signature` | Existing `except RPCRequestError` keeps working. On expiry or timeout, check the signature before sending again |
+| `send_and_confirm_transaction(tx, last_valid_block_height=...)` when `tx` has no blockhash | The supplied height was used with a freshly fetched blockhash | `ValueError` | Drop the argument, or set the blockhash yourself |
+| Signature returned by `send_and_confirm_transaction` | Whatever the node returned | The signature computed from the signed bytes; a different answer from the node raises | Nothing |
+| On-chain failure at a lower commitment than requested | Raised immediately | Raised once the failure reaches the requested commitment | Nothing |
+| WebSocket connection drop | Pending calls and subscriptions could hang | They raise `RPCRequestError`; the next subscribe reconnects | Catch it around `recv()` and resubscribe |
+| `keypair.public_key = ...` | Allowed | `AttributeError` | Create a new `Keypair` |
+| `Signature(64)`, `entropy_to_mnemonic(16)` and other integers passed as bytes | Silently became zero bytes | `TypeError` | Pass `bytes` |
+| Malformed transactions, token account data and Borsh input | Sometimes accepted | `ValueError` | Nothing for valid data |
+| `requestAirdrop` with `max_retries` | Could be retried | Never retried | Retry yourself if you want that |
+
+New code should prefer the helpers over a hand-written send loop:
+
+```python
+# 3.0
+latest = client.get_latest_blockhash()
+tx = Transaction(
+    fee_payer=wallet.public_key,
+    signers=[wallet],
+    instructions=[transfer(wallet.public_key, recipient, 10_000)],
+    recent_blockhash=latest.blockhash,
+)
+signature = client.send_and_confirm_transaction(tx)
+
+# 3.1
+signature = client.transfer_sol(wallet, recipient, lamports=10_000)
+```
+
+## 2.x to 3.0
+
+```bash
+python -m pip install --upgrade "solathon>=3,<4"
+```
+
+- **`solders` and `base58` are no longer dependencies.** Solathon 3 implements keys, messages and transactions itself. `to_solders()` and `from_solders()` are gone; to hand an object to code that uses `solders`, go through bytes: `Pubkey.from_bytes(bytes(public_key))`, `VersionedTransaction.from_bytes(transaction.serialize())`.
+- Wire formats are unchanged: addresses, signatures and serialized transactions are byte-for-byte the same.
+- New in 3.0: `AsyncWebSocketClient`, Token-2022 extensions, the stake and address lookup table programs, Borsh helpers, v1 transactions.
+- Python 3.11 remains the minimum.
+
+## 1.x to 2.0 (historical)
+
+These notes describe the 2.x line, which depended on `solders`. They are kept for projects still upgrading from 1.x; statements about `solders` do not apply to 3.x.
+
+### Runtime and installation
 
 Python 3.11 is now the minimum supported version. `solders` is a required dependency and provides canonical native implementations for core Solana primitives.
 
@@ -18,7 +75,7 @@ python -m pip install --upgrade "solathon[qr]>=2,<3"
 
 Importing `solathon` or `solathon.solana_pay` no longer imports the QR stack. Calling `create_qr()` without the extra raises an `ImportError` with installation guidance.
 
-## Public keys and keypairs
+### Public keys and keypairs
 
 `PublicKey` is immutable and backed by `solders.Pubkey`. Its `byte_value` is now a read-only `bytes` property. Code that mutated it must construct a new key instead.
 
@@ -50,7 +107,7 @@ For a 64-byte keypair, 2.0 verifies that the public half matches the seed. Previ
 
 Solathon keys, messages, and transactions expose `to_solders()` and corresponding `from_solders()` constructors where useful for interoperation.
 
-## Client lifecycle and RPC behavior
+### Client lifecycle and RPC behavior
 
 Use both clients as context managers:
 
@@ -91,7 +148,7 @@ As of September 2026, v1 is not active on public clusters. The gate above prepar
 
 After activation, an unprepared `getTransaction` call (or an entire `getBlock` result containing one v1 transaction) can fail with RPC error `-32015`. Prefer `encoding="base64"` when your application decodes v1 wire bytes, particularly above the legacy 1,232-byte limit.
 
-## Legacy and versioned transactions
+### Legacy and versioned transactions
 
 Legacy `Transaction` compilation now orders the fee payer and account metadata canonically, derives required signers from instructions, validates supplied signatures against the message, handles partial signatures explicitly, and enforces Solana's 1,232-byte packet limit. Invalid or incomplete input now generally raises `TypeError` or `ValueError` instead of incidental `AttributeError`, `IndexError`, or `RuntimeError`.
 
@@ -122,7 +179,7 @@ transaction = VersionedTransaction(message, [payer])
 
 2.0 also includes experimental `MessageV1` and `TransactionConfig` support for local Agave 4.2 testing. V1 has no ALTs, uses a 4,096-byte limit, and puts execution limits in its signed message config. Solathon requires explicit positive compute-unit and loaded-account-data limits and rejects Compute Budget instructions in v1 because the runtime ignores them. The v1 `priority_fee` is total lamports, not micro-lamports per compute unit.
 
-## Confirmation and expiration
+### Confirmation and expiration
 
 Do not confirm a transaction with a fixed sleep. Use its `lastValidBlockHeight`:
 
@@ -160,7 +217,7 @@ Construct them with `NonceInformation(nonce, nonce_instruction)`. Solathon
 validates the nonce value and compiles the required advance instruction first,
 matching the runtime's durable-nonce detection rule.
 
-## Amount conversion
+### Amount conversion
 
 `sol_to_lamport()` no longer truncates fractional lamports or silently accepts non-finite values. It accepts `Decimal`, strings, integers, and floats through exact decimal text conversion, and raises if the result is not an unsigned whole lamport.
 
@@ -174,7 +231,7 @@ assert lamport_to_sol_decimal(1) == Decimal("0.000000001")
 
 `lamport_to_sol()` remains available for compatibility and returns `float`; use `lamport_to_sol_decimal()` when precision matters.
 
-## SPL Token and Token-2022
+### SPL Token and Token-2022
 
 2.0 adds a deliberately limited token primitive layer:
 
@@ -188,7 +245,7 @@ Always pass the actual token program when deriving an ATA or building an instruc
 
 This is not a complete Token-2022 client. Pass parsed mint/account states via the `extensions` argument when building a generic transfer. Transfer-fee, transfer-hook, non-transferable, and unknown future extensions are rejected when a generic transfer cannot apply their semantics safely; parsers still preserve opaque TLV records for inspection. Extension-specific operations remain the application's responsibility.
 
-## Solana Pay
+### Solana Pay
 
 The URL and parsed-value types are intentionally stricter:
 
@@ -214,7 +271,7 @@ for reference in request.reference:
 
 `fetch_transaction()` now expects the Solana Pay transaction response to contain standard base64 wire bytes and validates size, signer requirements, existing signatures, and HTTPS transport before returning it. Treat the returned transaction as untrusted application input and show its details to the signer.
 
-## Upgrade checklist
+### Upgrade checklist
 
 1. Move production to Python 3.11+ and update the lock file.
 2. Install `[qr]` only where QR images are rendered.

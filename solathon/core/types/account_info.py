@@ -43,7 +43,7 @@ class AccountInfo:
         self.lamports = result["lamports"]
         self.owner = result["owner"]
         self.executable = result["executable"]
-        self.rent_epoch = result["rentEpoch"]
+        self.rent_epoch = result.get("rentEpoch")
         self.space = result.get("space", result.get("size"))
         self.size = self.space  # Backward-compatible alias.
         self.data = result["data"]

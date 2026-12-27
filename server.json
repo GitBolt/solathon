@@ -1,0 +1,48 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.GitBolt/solathon",
+  "title": "Solathon (Solana)",
+  "description": "Solana tools for agents: balances, tokens, accounts, decoded transactions, and guarded transfers.",
+  "version": "3.1.0",
+  "repository": {
+    "url": "https://github.com/GitBolt/solathon",
+    "source": "github"
+  },
+  "websiteUrl": "https://solathon.vercel.app/agents",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "solathon",
+      "version": "3.1.0",
+      "runtimeHint": "uvx",
+      "runtimeArguments": [
+        { "type": "named", "name": "--from", "value": "solathon[mcp]" },
+        { "type": "positional", "value": "solathon-mcp" }
+      ],
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        {
+          "name": "SOLANA_RPC_URL",
+          "description": "RPC endpoint URL, or one of: mainnet (default), devnet, testnet, localnet.",
+          "isRequired": false
+        },
+        {
+          "name": "SOLANA_PRIVATE_KEY",
+          "description": "Optional wallet: base58 secret key, JSON byte array, or keypair file path. Without it the server is read-only.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "SOLATHON_ALLOW_TRANSACTIONS",
+          "description": "Set to 1 to expose tools that sign and send transactions. Off by default.",
+          "isRequired": false
+        },
+        {
+          "name": "SOLATHON_ALLOW_MAINNET",
+          "description": "Set to 1 to allow transactions on mainnet-beta. Off by default.",
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}

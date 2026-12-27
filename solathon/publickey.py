@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 
-from .core.base58 import b58decode, b58encode, b58encode_str
+from .core.base58 import ALPHABET, b58decode, b58encode, b58encode_str
 from .core.ed25519 import (
     MAX_SEED_LENGTH,
     MAX_SEEDS,
@@ -15,6 +15,18 @@ from .core.ed25519 import (
 
 _ZERO_BYTES = bytes(32)
 _MAX_U256 = (1 << 256) - 1
+_MAX_BASE58_LENGTH = 44  # longest Base58 text that can encode 32 bytes
+_ADDRESS_HINT = "an address is 32 to 44 base58 characters"
+
+
+def _invalid_character_message(value: str) -> str:
+    position, character = next(
+        (index, char) for index, char in enumerate(value, 1) if char not in ALPHABET
+    )
+    return (
+        f"Invalid public key: {character!r} at position {position} is not a base58 "
+        f"character (0, O, I and l are not used); {_ADDRESS_HINT}"
+    )
 
 
 class PublicKey:
@@ -50,13 +62,20 @@ class PublicKey:
             raise TypeError("Public key cannot be a boolean")
 
         if isinstance(value, str):
+            # Decoding is quadratic, so bound untrusted text before decoding it.
+            if len(value) > _MAX_BASE58_LENGTH:
+                raise ValueError(
+                    f"Invalid public key: Base58 text is too long ({len(value)} "
+                    f"characters); {_ADDRESS_HINT}"
+                )
             try:
                 raw = b58decode(value)
-            except ValueError as error:
-                raise ValueError("Invalid public key") from error
+            except ValueError:
+                raise ValueError(_invalid_character_message(value)) from None
             if len(raw) != 32:
                 raise ValueError(
-                    f"Invalid public key: expected 32 bytes, got {len(raw)}"
+                    f"Invalid public key: expected 32 bytes, got {len(raw)}; "
+                    f"{_ADDRESS_HINT}"
                 )
             self._bytes = raw
             self._str = value
@@ -143,6 +162,15 @@ class PublicKey:
         if isinstance(other, PublicKey):
             return self._bytes < other._bytes
         return NotImplemented
+
+    def __le__(self, other: object) -> bool:
+        if isinstance(other, PublicKey):
+            return self._bytes <= other._bytes
+        return NotImplemented
+
+    def __reduce__(self) -> tuple[type[PublicKey], tuple[bytes]]:
+        # Never pickle the cached hash: bytes hashing is salted per process.
+        return type(self), (self._bytes,)
 
     def __hash__(self) -> int:
         cached = self._hash

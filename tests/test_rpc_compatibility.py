@@ -84,7 +84,7 @@ def test_current_rpc_config_shapes():
     try:
         assert client.get_block(42, "confirmed") == (
             "getBlock",
-            [42, {"maxSupportedTransactionVersion": 0, "commitment": "confirmed"}],
+            [42, {"maxSupportedTransactionVersion": 1, "commitment": "confirmed"}],
         )
         assert client.get_vote_accounts(keep_unstaked_delinquents=True) == (
             "getVoteAccounts",
@@ -96,7 +96,7 @@ def test_current_rpc_config_shapes():
                 "signature",
                 {
                     "encoding": "json",
-                    "maxSupportedTransactionVersion": 0,
+                    "maxSupportedTransactionVersion": 1,
                     "commitment": "confirmed",
                 },
             ],

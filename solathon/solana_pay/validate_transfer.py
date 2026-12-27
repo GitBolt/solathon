@@ -28,7 +28,7 @@ def validate_transfer(
     transfer_fields: CreateTransferFields,
     commitment: Commitment | None = "confirmed",
     *,
-    max_supported_transaction_version: int | None = 0,
+    max_supported_transaction_version: int | None = 1,
 ) -> TransactionElement:
     """Validate a confirmed SOL, SPL Token, or Token-2022 Pay transfer.
 
@@ -305,7 +305,11 @@ def _token_balance_change(
 ) -> tuple[int, int, int]:
     pre = _token_balance(meta.pre_token_balances, account_index, "pre")
     post = _token_balance(meta.post_token_balances, account_index, "post")
+    if post is None:
+        raise ValueError("Transaction metadata has no unique post token balance")
     for balance in (pre, post):
+        if balance is None:
+            continue
         if balance.get("mint") != str(mint):
             raise ValueError("Recipient token balance has the wrong mint")
         balance_program = balance.get("programId")
@@ -314,14 +318,17 @@ def _token_balance_change(
         balance_owner = balance.get("owner")
         if balance_owner is not None and balance_owner != str(recipient):
             raise ValueError("Recipient token balance has the wrong owner")
-    pre_amount, pre_decimals = _token_balance_amount(pre)
     post_amount, post_decimals = _token_balance_amount(post)
+    if pre is None:
+        # The recipient token account was created earlier in this transaction.
+        return 0, post_amount, post_decimals
+    pre_amount, pre_decimals = _token_balance_amount(pre)
     if pre_decimals != post_decimals:
         raise ValueError("Recipient token balance decimals changed")
     return pre_amount, post_amount, pre_decimals
 
 
-def _token_balance(balances, account_index: int, position: str) -> dict:
+def _token_balance(balances, account_index: int, position: str) -> dict | None:
     if not isinstance(balances, list):
         raise ValueError(f"Transaction metadata is missing {position} token balances")
     matches = [
@@ -332,6 +339,8 @@ def _token_balance(balances, account_index: int, position: str) -> dict:
         and not isinstance(balance.get("accountIndex"), bool)
         and balance.get("accountIndex") == account_index
     ]
+    if not matches:
+        return None
     if len(matches) != 1:
         raise ValueError(f"Transaction metadata has no unique {position} token balance")
     return matches[0]

@@ -12,7 +12,10 @@ export async function generateMetadata({ params }) {
   return {
     ...metadata,
     alternates: {
-      canonical
+      canonical,
+      types: {
+        'text/markdown': `https://solathon.vercel.app${slug === '/' ? '/index' : slug}.md`
+      }
     },
     openGraph: {
       title: metadata.title ? `${metadata.title} | Solathon Docs` : 'Solathon Docs',

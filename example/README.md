@@ -9,7 +9,14 @@ poetry run python example/token_primitives.py
 poetry run python example/solana_pay/main.py
 ```
 
-None of those commands submits a transaction. The v1 sample is for local format testing only; public Solana clusters do not yet accept v1.
+None of those commands submits a transaction.
+
+`helpers.py` shows the one-call helpers end to end with test funds: airdrop, send SOL, create a token, mint it, send it and read balances. It needs a local validator (`solana-test-validator`) or a devnet URL:
+
+```bash
+poetry run python example/helpers.py
+poetry run python example/helpers.py https://api.devnet.solana.com
+```
 
 `send_transfer.py` is dry-run by default. It never contains or prints private-key material. Supply a CLI-compatible keypair file and recipient through arguments or environment variables:
 

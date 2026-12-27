@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -168,6 +169,27 @@ def transfer(
     )
 
 
+def transfer_many(
+    from_public_key: PublicKey,
+    recipients: Iterable[tuple[PublicKey, int]],
+) -> list[Instruction]:
+    """Return one SOL transfer instruction per recipient.
+
+    A legacy transaction holds about 20 transfers; split longer lists.
+
+    Args:
+        from_public_key: Signer sending the lamports.
+        recipients: ``(public_key, lamports)`` pairs.
+
+    Example:
+        instructions = transfer_many(sender, [(alice, 1_000), (bob, 2_000)])
+    """
+    return [
+        transfer(from_public_key, to_public_key, lamports)
+        for to_public_key, lamports in recipients
+    ]
+
+
 def transfer_with_seed(
     from_public_key: PublicKey,
     base_public_key: PublicKey,
@@ -306,6 +328,46 @@ def create_nonce_account(
             nonce_public_key=nonce_public_key,
             authority_public_key=authority_public_key,
         ),
+    ]
+
+
+def create_nonce_account_with_seed(
+    from_public_key: PublicKey,
+    nonce_public_key: PublicKey,
+    base_public_key: PublicKey,
+    seed: str,
+    authority_public_key: PublicKey,
+    lamports: int,
+) -> list[Instruction]:
+    """Return the two instructions that create a nonce account at a seeded address.
+
+    The nonce account needs no keypair of its own; only the base key signs.
+
+    Args:
+        from_public_key: Signer funding the account.
+        nonce_public_key: Address derived from the base key, ``seed`` and the
+            System Program.
+        base_public_key: Signer the address is derived from.
+        seed: Seed text, at most 32 UTF-8 bytes.
+        authority_public_key: Key allowed to advance the nonce and withdraw.
+        lamports: Balance to fund, at least the rent-exempt minimum for 80 bytes.
+
+    Example:
+        instructions = create_nonce_account_with_seed(
+            payer, nonce, payer, "nonce-1", payer, 1_447_680
+        )
+    """
+    return [
+        create_account_with_seed(
+            from_public_key=from_public_key,
+            new_account_public_key=nonce_public_key,
+            base_public_key=base_public_key,
+            seed=seed,
+            lamports=lamports,
+            space=NONCE_ACCOUNT_LENGTH,
+            program_id=SYSTEM_PROGRAM_ID,
+        ),
+        initialize_nonce_account(nonce_public_key, authority_public_key),
     ]
 
 

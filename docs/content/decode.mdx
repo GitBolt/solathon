@@ -1,0 +1,209 @@
+---
+title: Decoding transactions
+description: Turn a Solana transaction or instruction into typed data and a plain-text summary, check it before signing, and read SOL and token balance changes.
+---
+
+import { Callout } from 'nextra/components'
+import { Code } from '../components/Code'
+
+# Decoding transactions
+
+`solathon.decode` explains what a transaction does. It works offline: nothing
+is fetched and no signature is verified.
+
+It decodes these programs: System, Compute Budget, Memo, SPL Token, Token-2022
+(without confidential transfers), Associated Token Account, Stake, and Address
+Lookup Table. Any other instruction comes back as `"unknown"` with its raw
+accounts and data. For Anchor programs, use
+[`Program.decode_instruction`](/anchor).
+
+## Explain a confirmed transaction
+
+<Code>
+```python
+from solathon import Client, Keypair, decode_transaction
+
+wallet = Keypair.from_file("~/.config/solana/id.json")
+recipient = "B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai"
+
+client = Client("https://api.devnet.solana.com")
+signature = client.transfer_sol(wallet, recipient, sol="0.01", memo="invoice 1042")
+
+result = client.get_transaction(signature, commitment="confirmed")
+decoded = decode_transaction(result)
+print(decoded.summary())
+```
+</Code>
+
+<Code>
+```text
+Legacy transaction
+Fee payer: CpdyTpGceVT8hQWyxJb1pj16XUs45sxCGpWssv5zr8Zr
+Signers: CpdyTpGceVT8hQWyxJb1pj16XUs45sxCGpWssv5zr8Zr
+Status: succeeded
+Fee charged: 0.000005 SOL
+Compute budget: limit 21862 units
+Instructions:
+1. [compute-budget] Set the compute unit limit to 21862
+2. [system] Transfer 0.01 SOL from Cpdy...r8Zr to B3Bh...44ai
+3. [memo] Memo: "invoice 1042"
+Balance changes:
+- CpdyTpGceVT8hQWyxJb1pj16XUs45sxCGpWssv5zr8Zr: -0.010005 SOL
+- B3BhJ1nvPvEhx3hq3nfK8hx4WYcKZdbhavSobZEA44ai: +0.01 SOL
+```
+</Code>
+
+`get_transaction` with encoding `"json"` (the default) or `"base64"` works.
+`"jsonParsed"` does not, and raises `ValueError`. Malformed transaction JSON,
+bad signatures, out-of-range inner instruction indexes, or invalid balance
+entries also raise `ValueError`.
+
+The same information is available as attributes:
+
+<Code>
+```python
+for instruction in decoded.instructions:
+    print(instruction.program, instruction.name, instruction.args)
+
+print(decoded.version, decoded.fee_payer, decoded.succeeded, decoded.fee_lamports, decoded.error)
+```
+</Code>
+
+`decoded.succeeded` is `True` when `meta["err"]` is explicitly `None`, `False`
+when `meta["err"]` is set, and `None` when metadata or its `"err"` field is
+absent (in which case `decoded.summary()` prints `Status: unknown` when a fee
+is present).
+
+`decoded.to_dict()` returns the whole result as JSON-serializable data.
+
+## Check a transaction before signing it
+
+A decoded transaction can come from a `Transaction`, a `VersionedTransaction`,
+serialized bytes, or base64 text, such as a request from a web app:
+
+<Code>
+```python
+import base64
+
+from solathon import Transaction, transfer
+
+request = Transaction(
+    fee_payer=wallet.public_key,
+    instructions=[transfer(wallet.public_key, recipient, 10_000)],
+    recent_blockhash=client.get_latest_blockhash().blockhash,
+)
+unsigned = request.serialize(require_all_signatures=False)
+base64_text = base64.b64encode(unsigned).decode()
+
+decoded = decode_transaction(base64_text)
+print(decoded.summary())
+
+understood = not decoded.unresolved_accounts and all(
+    instruction.is_known for instruction in decoded.instructions
+)
+if not understood:
+    raise SystemExit("Not everything in this transaction was understood.")
+```
+</Code>
+
+<Callout type="warning">
+  Summaries shorten addresses for reading. Look-alike addresses can share their
+  first and last characters, so compare the full addresses in
+  `instruction.accounts` before you trust a transaction. Memos and token names
+  are written by whoever built the transaction. Treat them as untrusted text.
+
+  For token `batch` instructions, `instruction.is_known` is `False` if any
+  inner instruction in the batch is unrecognized. When `close_account` appears,
+  it transfers all lamports in the token account (including any wrapped SOL, not
+  just rent) to the destination. Note also that `initialize_immutable_owner` is
+  a no-op on classic SPL Token (it does not make the owner permanent), whereas
+  on Token-2022 it makes the owner permanent.
+</Callout>
+
+`decoded.uses_durable_nonce` is `True` when a signed copy stays valid until the
+nonce is advanced, instead of expiring after about a minute.
+
+### Address lookup tables
+
+A v0 transaction names some accounts only by their position in a lookup table.
+Without the table those accounts are `UnresolvedAccount` values. Pass the
+tables to resolve them:
+
+<Code>
+```python
+from solathon import MessageV0, VersionedTransaction
+
+message = MessageV0.compile(
+    payer=wallet.public_key,
+    instructions=[transfer(wallet.public_key, table_member, 10_000)],
+    recent_blockhash=client.get_latest_blockhash().blockhash,
+    lookup_tables=[lookup_table],
+)
+transaction = VersionedTransaction(message)
+
+print(decode_transaction(transaction).unresolved_accounts)
+decoded = decode_transaction(transaction, loaded_addresses=[lookup_table])
+assert not decoded.unresolved_accounts
+```
+</Code>
+
+`lookup_table` is what
+[`client.get_address_lookup_table`](/programs#address-lookup-table-alt-program)
+returns. Confirmed transactions carry the loaded addresses in their metadata, so
+they need no tables. If you pass `loaded_addresses` alongside `meta` that also
+carries `loadedAddresses` and the two disagree (or `loaded_addresses` is empty
+while `meta["loadedAddresses"]` is populated), `decode_transaction` raises
+`ValueError`.
+
+## Balance changes
+
+A confirmed transaction also says who gained and lost what:
+
+<Code>
+```python
+from solathon import PublicKey
+
+token = client.create_token(wallet, decimals=6)
+client.mint_tokens(wallet, token.mint, amount="100")
+signature = client.transfer_token(wallet, recipient, token.mint, amount="2.5")
+
+result = client.get_transaction(signature, commitment="confirmed")
+changes = decode_transaction(result).balance_changes
+
+received = changes.tokens[(PublicKey(recipient), token.mint)]
+print(received.amount, received.ui_amount)          # 2500000 2.500000
+print(changes.sol.get(wallet.public_key, 0))        # lamports, fee included
+```
+</Code>
+
+- `changes.sol` maps an address to its change in lamports. The fee payer's value
+  includes the network fee. A token account's value is its lamport change (rent
+  or any wrapped SOL), not token units.
+- `changes.tokens` maps `(owner, mint)` to a `TokenBalanceChange`, added up over
+  all of the owner's accounts for that mint.
+- Unchanged balances are left out, so read values with `.get(key, 0)`.
+
+If you only have the metadata, call `balance_changes(meta, account_keys)` from
+`solathon.decode`. It also validates `account_keys` against `meta["loadedAddresses"]`
+when both are present.
+
+## Decode one instruction
+
+<Code>
+```python
+from solathon import decode_instruction, transfer
+
+decoded = decode_instruction(transfer(wallet.public_key, recipient, 1_500_000_000))
+
+print(decoded.program, decoded.name, decoded.args)
+# system transfer {'lamports': 1500000000}
+print(decoded.accounts)     # addresses by role
+print(decoded.summary)      # one sentence
+```
+</Code>
+
+On an instruction, `summary` is a property. On a transaction, `summary()` is a
+method.
+
+`name` matches the Solathon function that builds the instruction, when there is
+one. Amounts in `args` are integers in base units or lamports.

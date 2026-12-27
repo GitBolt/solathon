@@ -7,7 +7,7 @@ import './globals.css'
 
 const siteUrl = 'https://solathon.vercel.app'
 const description =
-  'A fast, pure-Python Solana SDK with HTTP/2 JSON-RPC, multiplexed WebSocket PubSub, v0 and v1 transactions, SPL Token and Token-2022 extensions, Address Lookup Tables, Stake, Borsh, and Solana Pay.'
+  'Solathon is a Python SDK for Solana: sync and async RPC clients, one-call transfers, SPL Token and Token-2022, an Anchor IDL client, WebSockets, Solana Pay, x402, and tools for AI agents. No Rust toolchain needed.'
 
 export const metadata = {
   metadataBase: new URL(siteUrl),
@@ -31,6 +31,10 @@ export const metadata = {
     'Versioned Transactions Python',
     'Address Lookup Table Solana',
     'Solana Borsh Python',
+    'Anchor Python client',
+    'Solana MCP server',
+    'Solana AI agent tools',
+    'Solana seed phrase Python',
     'solana-py alternative'
   ],
   robots: {
@@ -86,7 +90,7 @@ const jsonLd = {
   },
   runtimePlatform: 'Python 3.11+',
   license: 'https://opensource.org/licenses/MIT',
-  version: '3.0.0'
+  version: '3.1.0'
 }
 
 const navbar = (

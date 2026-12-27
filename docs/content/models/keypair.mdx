@@ -1,6 +1,6 @@
 ---
 title: Keypair
-description: Generate, import, export, and sign with pure-Python Ed25519 Solana keypairs.
+description: Generate, import, export, and sign with Ed25519 Solana keypairs.
 ---
 
 import { Callout } from 'nextra/components'
@@ -32,9 +32,11 @@ The constructor generates a new keypair when called without an argument. It also
 import os
 from solathon import Keypair
 
+from_environment = Keypair.from_env("SOLANA_PRIVATE_KEY")
 from_base58 = Keypair.from_base58_string(os.environ["SOLANA_PRIVATE_KEY"])
 from_solana_cli = Keypair.from_file("~/.config/solana/id.json")
 deterministic = Keypair.from_seed(bytes(range(32)))
+from_raw = Keypair.from_bytes(bytes(deterministic))    # same as from_private_key
 
 # Explicit secret export boundaries
 raw_64 = bytes(keypair)
@@ -48,9 +50,13 @@ cli_json = keypair.to_json()
   Solana CLI keypair files as secrets. Never log or commit them.
 </Callout>
 
+`from_env`, seed phrases (`from_mnemonic`, `from_seed_phrase_and_passphrase`) and derivation paths are covered in [Wallets and seed phrases](/wallets).
+
 ## Attributes
 
-- `public_key`: immutable 32-byte `PublicKey`.
+The attributes are read-only. To use another key, create another `Keypair`.
+
+- `public_key`: immutable 32-byte `PublicKey`. `pubkey()` returns the same value.
 - `private_key`: immutable 64-byte `PrivateKey` (`str` and `repr` are redacted as `<redacted>`).
 - `key_pair`: underlying PyNaCl `SigningKey`.
 - `secret()`: returns the 32-byte Ed25519 seed.

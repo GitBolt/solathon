@@ -3,20 +3,30 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import random
 import sys
+import threading
 import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, cast
 
 import httpx
 
 from .. import __version__
 from ..publickey import PublicKey
+from ..signature import Signature
+from ..utils import RPCRequestError
 from .types import RPCResponse
 
 _PRIMITIVE_TYPES = (str, int, float, bool)
 _RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+# A blockhash only lasts about 30 seconds, so longer waits are pointless.
+_MAX_RETRY_DELAY = 30.0
+# The faucet builds a new transaction per call, so a replay can pay out twice.
+_NON_REPLAYABLE_METHODS = frozenset({"requestAirdrop"})
 _DEFAULT_LIMITS = httpx.Limits(
     max_connections=100,
     max_keepalive_connections=20,
@@ -27,7 +37,7 @@ _DEFAULT_LIMITS = httpx.Limits(
 def _encode_param(value: Any) -> Any:
     if value is None or type(value) in _PRIMITIVE_TYPES:
         return value
-    if isinstance(value, PublicKey):
+    if isinstance(value, (PublicKey, Signature)):
         return str(value)
     if isinstance(value, (bytes, bytearray, memoryview)):
         return base64.b64encode(value).decode("ascii")
@@ -54,12 +64,112 @@ def _retry_delay(
     if response is not None:
         retry_after = response.headers.get("Retry-After")
         if retry_after is not None:
-            try:
-                return max(0.0, float(retry_after))
-            except ValueError:
-                pass
-    delay = base_backoff * (2**attempt)
-    return delay + random.uniform(0.0, delay * 0.25)
+            seconds = _parse_retry_after(retry_after)
+            if seconds is not None:
+                return min(seconds, _MAX_RETRY_DELAY)
+    delay = base_backoff * (2 ** min(attempt, 32))
+    return min(delay + random.uniform(0.0, delay * 0.25), _MAX_RETRY_DELAY)
+
+
+def _parse_retry_after(value: str) -> float | None:
+    """Parse the delta-seconds or HTTP-date form of a Retry-After header."""
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except ValueError:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = (when - datetime.now(UTC)).total_seconds()
+    if math.isnan(seconds):
+        return None
+    return max(0.0, seconds)
+
+
+def _is_replayable(payload: Any) -> bool:
+    requests = payload if isinstance(payload, list) else [payload]
+    return all(item.get("method") not in _NON_REPLAYABLE_METHODS for item in requests)
+
+
+def _never_sent(error: Exception) -> bool:
+    """Whether the request certainly did not reach the server."""
+    return isinstance(
+        error,
+        (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.UnsupportedProtocol,
+        ),
+    )
+
+
+def _should_retry_error(error: httpx.TransportError, payload: Any) -> bool:
+    if isinstance(error, httpx.UnsupportedProtocol):
+        return False
+    return _never_sent(error) or _is_replayable(payload)
+
+
+def _should_retry_status(status_code: int, payload: Any) -> bool:
+    # Even a 429 can come from a gateway that already forwarded the request.
+    return status_code in _RETRYABLE_STATUS_CODES and _is_replayable(payload)
+
+
+class ResentResponse(dict[str, Any]):
+    """A response to a request whose earlier attempt may also have been served."""
+
+
+class RPCDecodeError(RPCRequestError, ValueError):
+    """The endpoint answered with a body that is not JSON."""
+
+
+def _decode_response(response: httpx.Response, payload: Any, resent: bool) -> Any:
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as error:
+        if response.text:
+            error.add_note(f"Response body: {response.text[:500]}")
+        raise
+    try:
+        result = response.json()
+    except ValueError as error:
+        raise RPCDecodeError(
+            f"RPC endpoint returned a non-JSON response: {response.text[:200]!r}",
+            code=response.status_code,
+            data=response.text,
+        ) from error
+    if resent and isinstance(result, dict):
+        return ResentResponse(_accept_resent_transaction(payload, result))
+    return result
+
+
+def _accept_resent_transaction(payload: Any, result: Any) -> Any:
+    """Treat AlreadyProcessed as success when this client resent the transaction.
+
+    A retried ``sendTransaction`` fails preflight if the first attempt landed
+    but its response was lost, which would otherwise hide a sent transaction.
+    """
+    if (
+        not isinstance(payload, dict)
+        or payload.get("method") != "sendTransaction"
+        or not isinstance(result, dict)
+        or not isinstance(result.get("error"), dict)
+    ):
+        return result
+    data = result["error"].get("data")
+    if not isinstance(data, dict) or data.get("err") != "AlreadyProcessed":
+        return result
+    signature = first_signature(base64.b64decode(payload["params"][0]))
+    return {"jsonrpc": "2.0", "id": result.get("id"), "result": signature}
+
+
+def first_signature(wire: bytes) -> str:
+    # v1 is marked 0x81, then the signer count, and ends with the signatures.
+    # Legacy and v0 start with a one-byte signature count.
+    start = len(wire) - 64 * wire[1] if wire[0] == 0x81 else 1
+    return str(Signature(wire[start : start + 64]))
 
 
 def _request_headers() -> dict[str, str]:
@@ -74,23 +184,26 @@ def _request_headers() -> dict[str, str]:
 
 
 class RequestBuilder:
-    __slots__ = ("request_id",)
+    __slots__ = ("request_id", "_id_lock")
 
     def __init__(self) -> None:
         self.request_id = 0
+        self._id_lock = threading.Lock()
 
     def build_data(
         self,
         method: str,
-        params: list[Any] | None = None,
+        params: list[Any] | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not method:
             raise ValueError("RPC method cannot be empty")
 
-        self.request_id += 1
+        with self._id_lock:
+            self.request_id += 1
+            request_id = self.request_id
         return {
             "jsonrpc": "2.0",
-            "id": self.request_id,
+            "id": request_id,
             "method": method,
             "params": _encode_param(
                 [] if params is None or params == [None] else params
@@ -144,6 +257,7 @@ class HTTPClient(RequestBuilder):
     def _post(self, payload: Any) -> Any:
         body = _dumps_compact(payload)
         attempt = 0
+        resent = False
         while True:
             try:
                 response = self.client.post(
@@ -151,23 +265,25 @@ class HTTPClient(RequestBuilder):
                     headers=self.headers,
                     content=body,
                 )
-            except httpx.TransportError:
-                if attempt >= self.max_retries:
+            except httpx.TransportError as error:
+                if attempt >= self.max_retries or not _should_retry_error(
+                    error, payload
+                ):
                     raise
+                resent = resent or not _never_sent(error)
                 time.sleep(_retry_delay(attempt, self.retry_backoff))
                 attempt += 1
                 continue
 
-            if (
-                response.status_code in _RETRYABLE_STATUS_CODES
-                and attempt < self.max_retries
+            if attempt < self.max_retries and _should_retry_status(
+                response.status_code, payload
             ):
+                resent = True
                 time.sleep(_retry_delay(attempt, self.retry_backoff, response))
                 attempt += 1
                 continue
 
-            response.raise_for_status()
-            return response.json()
+            return _decode_response(response, payload, resent)
 
     def send(self, data: dict[str, Any]) -> RPCResponse:
         return cast(RPCResponse[Any], self._post(data))
@@ -181,6 +297,10 @@ class HTTPClient(RequestBuilder):
         if self._owns_client:
             self.client.close()
 
+    def _ensure_open(self) -> None:
+        if self._owns_client and self.client.is_closed:
+            self.client = self._new_client()
+
     def refresh(self) -> None:
         if self._owns_client:
             self.close()
@@ -188,6 +308,7 @@ class HTTPClient(RequestBuilder):
         self.reset()
 
     def __enter__(self) -> HTTPClient:
+        self._ensure_open()
         return self
 
     def __exit__(self, *args: Any) -> None:
@@ -232,6 +353,7 @@ class AsyncHTTPClient(RequestBuilder):
     async def _post(self, payload: Any) -> Any:
         body = _dumps_compact(payload)
         attempt = 0
+        resent = False
         while True:
             try:
                 response = await self.client.post(
@@ -239,23 +361,25 @@ class AsyncHTTPClient(RequestBuilder):
                     headers=self.headers,
                     content=body,
                 )
-            except httpx.TransportError:
-                if attempt >= self.max_retries:
+            except httpx.TransportError as error:
+                if attempt >= self.max_retries or not _should_retry_error(
+                    error, payload
+                ):
                     raise
+                resent = resent or not _never_sent(error)
                 await asyncio.sleep(_retry_delay(attempt, self.retry_backoff))
                 attempt += 1
                 continue
 
-            if (
-                response.status_code in _RETRYABLE_STATUS_CODES
-                and attempt < self.max_retries
+            if attempt < self.max_retries and _should_retry_status(
+                response.status_code, payload
             ):
+                resent = True
                 await asyncio.sleep(_retry_delay(attempt, self.retry_backoff, response))
                 attempt += 1
                 continue
 
-            response.raise_for_status()
-            return response.json()
+            return _decode_response(response, payload, resent)
 
     async def send(self, data: dict[str, Any]) -> RPCResponse:
         return cast(RPCResponse[Any], await self._post(data))
@@ -272,6 +396,10 @@ class AsyncHTTPClient(RequestBuilder):
         if self._owns_client:
             await self.client.aclose()
 
+    def _ensure_open(self) -> None:
+        if self._owns_client and self.client.is_closed:
+            self.client = self._new_client()
+
     async def refresh(self) -> None:
         if self._owns_client:
             await self.close()
@@ -279,6 +407,7 @@ class AsyncHTTPClient(RequestBuilder):
         self.reset()
 
     async def __aenter__(self) -> AsyncHTTPClient:
+        self._ensure_open()
         return self
 
     async def __aexit__(self, *args: Any) -> None:

@@ -47,7 +47,11 @@ jobs:
           poetry run ruff format --check .
           poetry run ruff check .
       - name: Audit dependencies
-        run: poetry run pip-audit
+        # CVE-2026-137940 (Pillow ImageMath divide overflow) has no fixed
+        # release yet. Pillow is only installed by the optional `qr` extra and
+        # Solathon never calls ImageMath. Remove the exception once Pillow
+        # ships a fix.
+        run: poetry run pip-audit --ignore-vuln CVE-2026-137940
       - name: Build and smoke-test distributions
         run: |
           poetry check --lock
@@ -56,7 +60,9 @@ jobs:
           /tmp/solathon-wheel-test/bin/python -m pip install dist/*.whl
           /tmp/solathon-wheel-test/bin/python -m pip check
           cd /tmp
-          /tmp/solathon-wheel-test/bin/python -c "import importlib.util, sys; import solathon; assert solathon.__version__ == '3.0.0'; assert 'qrcode' not in sys.modules; assert importlib.util.find_spec('qrcode') is None; assert importlib.util.find_spec('solders') is None"
+          /tmp/solathon-wheel-test/bin/python -c "import importlib.util, sys; import solathon; assert solathon.__version__ == '3.1.0'; assert 'qrcode' not in sys.modules; assert importlib.util.find_spec('qrcode') is None; assert importlib.util.find_spec('solders') is None; assert importlib.util.find_spec('mcp') is None; import importlib.resources as r; assert (r.files('solathon') / '.agents/skills/solathon/SKILL.md').is_file(); from solathon import Client, Keypair, SolanaToolkit, decode_transaction, generate_mnemonic; assert Keypair.from_mnemonic(generate_mnemonic()).public_key"
+          /tmp/solathon-wheel-test/bin/python -m pip install 'mcp>=1.30,<3'
+          SOLANA_RPC_URL=devnet /tmp/solathon-wheel-test/bin/solathon-mcp --list-tools > /dev/null
 
   docs:
     runs-on: ubuntu-latest

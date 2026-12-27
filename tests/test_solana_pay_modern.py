@@ -569,7 +569,7 @@ def test_validate_native_transfer_checks_final_instruction_memo_and_net_amount()
     class Client:
         def get_transaction(self, signature, **kwargs):
             assert signature == "signature"
-            assert kwargs["max_supported_transaction_version"] == 0
+            assert kwargs["max_supported_transaction_version"] == 1
             return response
 
     assert (

@@ -23,6 +23,7 @@ Run via::
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -30,6 +31,7 @@ import tempfile
 import time
 from decimal import Decimal
 
+import httpx
 import pytest
 
 from solathon import (
@@ -131,6 +133,12 @@ def local_validator():
             str(faucet_port),
             "--bind-address",
             "127.0.0.1",
+            # Own gossip and dynamic ports, so this does not collide with a
+            # validator that is already running on the defaults.
+            "--gossip-port",
+            "18000",
+            "--dynamic-port-range",
+            "18001-18030",
             "--reset",
             "--quiet",
         ],
@@ -835,3 +843,181 @@ def test_live_async_client_and_multiplexed_websockets(
             assert accounts[2] is None
 
     asyncio.run(run())
+
+
+def test_live_one_call_helpers(local_validator, funded_payer: Keypair) -> None:
+    """transfer_sol, create_token, mint_tokens, transfer_token and balances."""
+    from solathon import (
+        SimulationError,
+        decode_transaction,
+        get_associated_token_address,
+    )
+
+    recipient = Keypair()
+    with Client(local_validator["rpc_url"], local=True) as client:
+        wallet = Keypair()
+        client.airdrop(wallet, sol=5)
+        assert client.get_sol_balance(wallet) == Decimal(5)
+
+        seen: list[str] = []
+        signature = client.transfer_sol(
+            wallet,
+            recipient.public_key,
+            sol="0.25",
+            memo="live",
+            priority_fee="auto",
+            on_signature=seen.append,
+        )
+        assert seen == [signature]
+        assert client.get_sol_balance(recipient) == Decimal("0.25")
+        raw = client.build_and_send_request(
+            "getTransaction",
+            [
+                signature,
+                {
+                    "encoding": "base64",
+                    "commitment": "confirmed",
+                    "maxSupportedTransactionVersion": 0,
+                },
+            ],
+        )
+        summary = decode_transaction(raw).summary()
+        assert "Transfer 0.25 SOL" in summary and 'Memo: "live"' in summary
+
+        with pytest.raises(SimulationError, match="needs 100 SOL"):
+            client.transfer_sol(wallet, recipient.public_key, sol=100)
+        with pytest.raises(SimulationError):
+            client.transfer_sol(Keypair(), recipient.public_key, sol=1)
+
+        # Classic token.
+        classic = client.create_token(wallet, decimals=6)
+        assert classic.program_id == TOKEN_PROGRAM_ID
+        client.mint_tokens(wallet, classic.mint, amount="1000")
+        client.transfer_token(wallet, recipient.public_key, classic.mint, amount="1.5")
+        received = client.get_token_balance(recipient, classic.mint)
+        assert received.exists and received.amount == 1_500_000
+        assert client.get_token_balance(wallet, classic.mint).ui_amount == Decimal(
+            "998.5"
+        )
+
+        # Token-2022 with on-chain metadata and a 1% transfer fee.
+        fancy = client.create_token(
+            wallet,
+            decimals=2,
+            name="Live Coin",
+            symbol="LIVE",
+            uri="https://example.com/live.json",
+            transfer_fee_basis_points=100,
+            max_transfer_fee=10_000,
+        )
+        assert fancy.program_id == TOKEN_2022_PROGRAM_ID
+        mint_state = client.get_token_mint(fancy.mint, commitment="confirmed")
+        metadata = parse_token_metadata(
+            mint_state.get_extension(TokenExtensionType.TOKEN_METADATA)
+        )
+        assert (metadata.name, metadata.symbol) == ("Live Coin", "LIVE")
+        client.mint_tokens(wallet, fancy.mint, amount="100")
+        client.transfer_token(wallet, recipient.public_key, fancy.mint, amount="50")
+        assert client.get_token_balance(recipient, fancy.mint).ui_amount == Decimal(
+            "49.5"
+        )
+
+        # Refusals that protect funds, before anything is signed.
+        unborn = get_associated_token_address(Keypair().public_key, classic.mint)
+        with pytest.raises(ValueError, match="not a wallet address"):
+            client.transfer_token(wallet, unborn, classic.mint, amount=1)
+        with pytest.raises(ValueError, match="not a token account"):
+            client.transfer_token(wallet, classic.mint, classic.mint, amount=1)
+        with pytest.raises(ValueError, match="not the mint authority"):
+            client.mint_tokens(recipient, classic.mint, amount=1)
+
+        held = {balance.mint for balance in client.get_token_balances(wallet)}
+        assert {classic.mint, fancy.mint} <= held
+
+
+def test_live_lost_send_response_pays_exactly_once(
+    local_validator, funded_payer: Keypair
+) -> None:
+    """The node forwards the transaction but its reply never arrives."""
+    recipient = Keypair().public_key
+    dropped: list[int] = []
+
+    class Lossy(httpx.HTTPTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            response = super().handle_request(request)
+            if b'"sendTransaction"' in request.content and not dropped:
+                dropped.append(1)
+                response.read()
+                raise httpx.ReadTimeout("simulated lost reply", request=request)
+            return response
+
+    with Client(
+        local_validator["rpc_url"], http_client=httpx.Client(transport=Lossy())
+    ) as client:
+        client.transfer_sol(funded_payer, recipient, lamports=1_000_000)
+        assert dropped == [1]
+        assert client.get_balance(recipient, commitment="confirmed") == 1_000_000
+
+
+def test_live_async_helpers_and_agent_toolkit(
+    local_validator, funded_payer: Keypair
+) -> None:
+    from solathon.agent import SolanaToolkit
+
+    wallet = Keypair()
+    other = Keypair()
+
+    async def run() -> PublicKey:
+        async with AsyncClient(local_validator["rpc_url"], local=True) as client:
+            await client.airdrop(wallet, sol=3)
+            token = await client.create_token(
+                wallet, decimals=6, name="Async Coin", symbol="ASY"
+            )
+            await client.mint_tokens(wallet, token.mint, amount="7")
+            balance = await client.get_token_balance(wallet, token.mint)
+            assert balance.ui_amount == Decimal(7)
+            await client.transfer_sol(
+                wallet, other.public_key, sol="0.5", commitment="finalized"
+            )
+            return token.mint
+
+    mint = asyncio.run(run())
+
+    with Client(local_validator["rpc_url"], local=True) as client:
+        approvals: list[str] = []
+        toolkit = SolanaToolkit(
+            client,
+            wallet,
+            allow_transactions=True,
+            max_sol_total="0.15",
+            token_limits={str(mint): "5"},
+            approve=lambda call: approvals.append(call.name) or True,
+        )
+        sent = toolkit.call(
+            "transfer_sol", {"recipient": str(other.public_key), "amount_sol": "0.1"}
+        )
+        explained = toolkit.call("get_transaction", {"signature": sent["signature"]})
+        assert explained["succeeded"] and "Transfer 0.1 SOL" in explained["summary"]
+        assert (
+            "total budget"
+            in json.loads(
+                toolkit.run(
+                    "transfer_sol",
+                    {"recipient": str(other.public_key), "amount_sol": "0.1"},
+                )
+            )["error"]
+        )
+        toolkit.call(
+            "transfer_token",
+            {"recipient": str(other.public_key), "mint": str(mint), "amount": "2"},
+        )
+        assert (
+            toolkit.call(
+                "get_token_balance",
+                {"mint": str(mint), "address": str(other.public_key)},
+            )["ui_amount"]
+            == "2.000000"
+        )
+        info = toolkit.call("get_token_info", {"mint": str(mint)})
+        assert info["name"] == "Async Coin" and info["symbol"] == "ASY"
+        assert approvals == ["transfer_sol", "transfer_token"]

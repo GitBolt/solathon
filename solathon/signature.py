@@ -9,6 +9,29 @@ from .core.base58 import b58decode, b58encode, b58encode_str
 from .publickey import PublicKey, PublicKeyLike
 
 _DEFAULT_SIGNATURE_BYTES = bytes(64)
+_MAX_BASE58_LENGTH = 88  # longest Base58 text that can encode 64 bytes
+
+
+def _signature_bytes(value: object) -> bytes:
+    """Return an immutable copy of a signature; ``bytes(64)`` must not be one."""
+    if type(value) is bytes:
+        return value
+    if isinstance(value, Signature):
+        return value._bytes
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    raise TypeError("Signature must be bytes-like or a Signature")
+
+
+def _message_bytes(message: object) -> bytes:
+    """Normalize a message the same way for signing and for verifying."""
+    if type(message) is bytes:
+        return message
+    if isinstance(message, str):
+        return message.encode("utf-8")
+    if isinstance(message, (bytes, bytearray, memoryview)):
+        return bytes(message)
+    raise TypeError("Message argument must be either string or bytes")
 
 
 class Signature:
@@ -39,6 +62,9 @@ class Signature:
             return
 
         if isinstance(value, str):
+            # Decoding is quadratic, so bound untrusted text before decoding it.
+            if len(value) > _MAX_BASE58_LENGTH:
+                raise ValueError("Invalid signature: Base58 text is too long")
             try:
                 raw = b58decode(value)
             except ValueError as error:
@@ -52,8 +78,8 @@ class Signature:
             self._hash = None
             return
 
-        if isinstance(value, bool):
-            raise TypeError("Signature cannot be a boolean")
+        if isinstance(value, int):
+            raise TypeError("Signature cannot be an integer")
 
         try:
             raw = bytes(value)
@@ -98,9 +124,15 @@ class Signature:
     def byte_value(self) -> bytes:
         return self._bytes
 
-    def verify(self, public_key: PublicKeyLike, message: bytes) -> bool:
-        """Return True if this signature is valid for ``public_key`` over ``message``."""
+    def verify(self, public_key: PublicKeyLike, message: bytes | str) -> bool:
+        """Return True if this signature is valid for ``public_key`` over ``message``.
+
+        Takes the same messages as :meth:`Keypair.sign_message`: a ``str`` is
+        encoded as UTF-8 and bytes-like values are used as they are. Any other
+        type raises ``TypeError``.
+        """
         key = public_key if isinstance(public_key, PublicKey) else PublicKey(public_key)
+        message = _message_bytes(message)
         try:
             VerifyKey(key._bytes).verify(message, self._bytes)
             return True
@@ -130,6 +162,10 @@ class Signature:
         if isinstance(other, Signature):
             return self._bytes == other._bytes
         return NotImplemented
+
+    def __reduce__(self) -> tuple[type[Signature], tuple[bytes]]:
+        # Never pickle the cached hash: bytes hashing is salted per process.
+        return type(self), (self._bytes,)
 
     def __hash__(self) -> int:
         cached = self._hash

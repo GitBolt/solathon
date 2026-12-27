@@ -215,12 +215,9 @@ def test_replace_recent_blockhash_simulation_stays_offline_and_matches_async():
             assert await async_client.simulate_transaction(
                 async_transaction, replace_recent_blockhash=True
             ) == {"err": None}
-            assert sync_transaction.recent_blockhash == (
-                "11111111111111111111111111111111"
-            )
-            assert async_transaction.recent_blockhash == (
-                "11111111111111111111111111111111"
-            )
+            # Simulation must not leave its placeholder blockhash behind.
+            assert sync_transaction.recent_blockhash is None
+            assert async_transaction.recent_blockhash is None
             assert async_capture["request"] == sync_capture["request"]
         finally:
             sync_client.http.client.close()
@@ -328,6 +325,10 @@ def test_confirm_transaction_is_commitment_and_block_height_aware():
         client.http.client.close()
 
 
+_FAKE_WIRE = bytes([1]) + bytes(64) + b"message"
+_FAKE_SIGNATURE = "1" * 64  # base58 of 64 zero bytes
+
+
 class _FakeTransaction(Transaction):
     def __init__(self):
         self.recent_blockhash = None
@@ -340,7 +341,8 @@ class _FakeTransaction(Transaction):
 
     def serialize(self, *args, **kwargs):
         self.serialize_count += 1
-        return b"signed-once"
+        # One signature slot (64 zero bytes) followed by a message.
+        return _FAKE_WIRE
 
 
 def test_send_and_confirm_signs_and_sends_exactly_once():
@@ -354,7 +356,7 @@ def test_send_and_confirm_signs_and_sends_exactly_once():
     def send(payload, options=None):
         confirmed["payload"] = payload
         confirmed["options"] = options
-        return "signature"
+        return _FAKE_SIGNATURE
 
     client.send_raw_transaction = send
 
@@ -364,11 +366,11 @@ def test_send_and_confirm_signs_and_sends_exactly_once():
 
     client.confirm_transaction = confirm
     try:
-        assert client.send_and_confirm_transaction(transaction) == "signature"
+        assert client.send_and_confirm_transaction(transaction) == _FAKE_SIGNATURE
         assert transaction.recent_blockhash == "blockhash"
         assert transaction.sign_count == 1
         assert transaction.serialize_count == 1
-        assert confirmed["payload"] == b"signed-once"
+        assert confirmed["payload"] == _FAKE_WIRE
         assert confirmed["options"] == {
             "preflightCommitment": "finalized",
             "minContextSlot": 40,
@@ -389,7 +391,7 @@ def test_send_and_confirm_durable_nonce_requires_timeout_not_block_height():
     client.get_latest_blockhash = lambda *args, **kwargs: pytest.fail(
         "durable nonces must not fetch an unrelated recent blockhash"
     )
-    client.send_raw_transaction = lambda payload, options=None: "signature"
+    client.send_raw_transaction = lambda payload, options=None: _FAKE_SIGNATURE
     confirmed = {}
 
     def confirm(signature, **kwargs):
@@ -407,7 +409,8 @@ def test_send_and_confirm_durable_nonce_requires_timeout_not_block_height():
             )
 
         assert (
-            client.send_and_confirm_transaction(transaction, timeout=5) == "signature"
+            client.send_and_confirm_transaction(transaction, timeout=5)
+            == _FAKE_SIGNATURE
         )
         assert confirmed["last_valid_block_height"] is None
         assert confirmed["timeout"] == 5

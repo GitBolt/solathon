@@ -1,6 +1,6 @@
 ---
 title: Versioned Transactions (v0 & v1)
-description: Pure-Python compilation, signing, and wire serialization for Solana v0 Address Lookup Table transactions and SIMD-0385 v1 transactions.
+description: Compile, sign and serialize Solana v0 transactions with Address Lookup Tables, and SIMD-0385 v1 transactions.
 ---
 
 import { Callout } from 'nextra/components'
@@ -8,7 +8,9 @@ import { Code } from '../../components/Code'
 
 # Versioned Transactions
 
-Solathon 3 implements **100% pure-Python** compilation, canonical account ordering, sanitization, signing, and binary wire serialization for both **v0 (Address Lookup Tables)** and **experimental SIMD-0385 v1** transactions, with zero `solders` or Rust dependencies.
+Solathon compiles, sanitizes, signs and serializes both **v0 (Address Lookup Tables)** and **v1 (SIMD-0385)** transactions. Both versions are live on mainnet.
+
+If you only need lookup tables, [`client.send_instructions(..., lookup_tables=[...])`](/helpers#send_instructions) builds, sends and confirms a v0 transaction in one call.
 
 ## Version 0 with Address Lookup Tables
 
@@ -70,7 +72,11 @@ wire_bytes = transaction.serialize()
 </Code>
 
 <Callout type="warning">
-  Do not submit v1 transactions until your target cluster activates SIMD-0385.
+  Version 1 is active on mainnet. A local validator or private cluster may run
+  an older release that rejects it, so check your target cluster first.
+</Callout>
+
+<Callout type="info">
   Compute Budget Program instructions are no-ops in v1, so Solathon rejects them
   and requires inline `TransactionConfig` fields instead.
 </Callout>
@@ -85,8 +91,12 @@ cosigner_sig = cosigner.sign_message(message_bytes)
 transaction.add_signature(cosigner.public_key, cosigner_sig)
 wire_bytes = transaction.serialize()
 
-# Fast pure-Python wire parser (~13 µs per v0 transaction)
+# Read it back
 decoded = VersionedTransaction.from_buffer(wire_bytes)
 assert decoded.verify_signatures()
 ```
 </Code>
+
+## Reading versioned transactions
+
+`get_transaction`, `get_block` and `block_subscribe` accept transactions up to version 1 by default. See [Versioned responses](/clients/client#versioned-responses). To explain what a versioned transaction does, use [`decode_transaction`](/decode).

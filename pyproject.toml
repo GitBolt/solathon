@@ -1,35 +1,46 @@
 [project]
 name = "solathon"
-version = "3.0.0"
-description = "A blazing-fast, pure-Python, feature-complete Solana SDK with HTTP, WebSocket PubSub, Token-2022, Versioned Transactions, and Solana Pay."
+version = "3.1.0"
+description = "Python SDK for Solana: sync and async RPC clients, one-call transfers, SPL Token and Token-2022, Anchor IDL client, WebSockets, Solana Pay, x402, and tools for AI agents (MCP server). No Rust toolchain needed."
 license = "MIT"
 authors = [{ name = "GitBolt" }]
 readme = "README.md"
 keywords = [
     "solana",
+    "solana-sdk",
     "web3",
-    "sdk",
     "blockchain",
     "crypto",
     "rpc",
+    "json-rpc",
     "websocket",
+    "asyncio",
+    "wallet",
+    "bip39",
     "spl-token",
     "token-2022",
+    "anchor",
     "solana-pay",
+    "x402",
+    "mcp",
+    "ai-agents",
+    "llm-tools",
     "pure-python",
 ]
 requires-python = ">=3.11,<4.0"
 dependencies = [
-    "httpx>=0.28.1,<0.29.0",
+    "httpx>=0.28.1,<0.30.0",
     "pynacl>=1.6.2,<2.0.0",
-    "websockets>=15.0,<17.0",
+    "websockets>=15.0,<18.0",
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
+    "Framework :: AsyncIO",
     "Operating System :: OS Independent",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Software Development",
+    "Topic :: Office/Business :: Financial",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -41,12 +52,19 @@ classifiers = [
 [project.optional-dependencies]
 qr = ["qrcode[pil]>=8.2,<9.0"]
 http2 = ["h2>=4.1.0,<5.0.0"]
+mcp = ["mcp>=1.30,<3.0"]
+
+[project.scripts]
+solathon-mcp = "solathon.mcp_server:main"
 
 [project.urls]
 Homepage = "https://solathon.vercel.app"
 Documentation = "https://solathon.vercel.app"
 Repository = "https://github.com/GitBolt/solathon"
 Changelog = "https://github.com/GitBolt/solathon/blob/master/CHANGELOG.md"
+Issues = "https://github.com/GitBolt/solathon/issues"
+"Migration guide" = "https://solathon.vercel.app/migrate"
+"Docs for AI tools (llms.txt)" = "https://solathon.vercel.app/llms.txt"
 
 [tool.poetry]
 include = [

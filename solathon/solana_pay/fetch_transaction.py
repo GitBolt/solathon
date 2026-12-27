@@ -64,7 +64,7 @@ def fetch_transaction(
                 content.extend(chunk)
         try:
             payload = json.loads(content)
-        except (UnicodeDecodeError, ValueError) as error:
+        except (RecursionError, ValueError) as error:
             raise ValueError(
                 "Transaction request response is not valid JSON"
             ) from error

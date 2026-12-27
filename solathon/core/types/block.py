@@ -86,6 +86,24 @@ class MessageType(TypedDict, total=False):
     transactionConfig: dict[str, Any]
 
 
+def _parsed_header(account_keys: list[Any]) -> HeaderType:
+    """Rebuild the header that ``jsonParsed`` messages leave out."""
+    signers = readonly_signers = readonly_unsigned = 0
+    for key in account_keys:
+        if not isinstance(key, dict) or key.get("source") == "lookupTable":
+            continue
+        if key.get("signer"):
+            signers += 1
+            readonly_signers += not key.get("writable")
+        else:
+            readonly_unsigned += not key.get("writable")
+    return {
+        "numRequiredSignatures": signers,
+        "numReadonlySignedAccounts": readonly_signers,
+        "numReadonlyUnsignedAccounts": readonly_unsigned,
+    }
+
+
 class Message:
     """
     Convert Message JSON to Class
@@ -109,7 +127,9 @@ class Message:
             PublicKey(entry["pubkey"] if isinstance(entry, dict) else entry)
             for entry in self.account_key_details
         ]
-        header = Header(response["header"])
+        header = Header(
+            response.get("header") or _parsed_header(self.account_key_details)
+        )
         self.header = MessageHeader(
             num_required_signatures=header.num_required_signatures,
             num_readonly_signed_accounts=header.num_readonly_signed_accounts,
@@ -328,9 +348,9 @@ class Block:
         self.previous_blockhash = response["previousBlockhash"]
         self.transactions = [
             TransactionElement(transaction)
-            for transaction in response.get("transactions", [])
+            for transaction in response.get("transactions") or []
         ]
-        self.signatures = response.get("signatures", [])
+        self.signatures = response.get("signatures") or []
         self.rewards = response.get("rewards")
         self.num_reward_partitions = response.get("numRewardPartitions")
 

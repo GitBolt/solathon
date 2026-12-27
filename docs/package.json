@@ -1,6 +1,6 @@
 {
   "name": "solathon-docs",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
   "description": "Documentation site for Solathon",
   "repository": {
@@ -13,7 +13,10 @@
     "node": ">=22"
   },
   "scripts": {
+    "agent-docs": "node scripts/generate-agent-docs.mjs",
+    "predev": "node scripts/generate-agent-docs.mjs",
     "dev": "next dev",
+    "prebuild": "node scripts/generate-agent-docs.mjs",
     "build": "next build",
     "postinstall": "node scripts/patch-nextra-layout.mjs",
     "start": "next start"

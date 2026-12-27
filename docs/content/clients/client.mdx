@@ -21,6 +21,11 @@ class Client:
         clean_response: bool = True,
         timeout: float = 30.0,
         http_client: httpx.Client | None = None,
+        *,
+        headers: Mapping[str, str] | None = None,
+        http2: bool = False,
+        max_retries: int = 0,
+        retry_backoff: float = 0.25,
     ): ...
 ```
 </Code>
@@ -32,6 +37,11 @@ class Client:
 - `timeout` configures the internally managed HTTP client.
 - `http_client` supports dependency injection; Solathon does not take
   ownership of an injected client.
+- `headers` adds HTTP headers, for example a provider's API key.
+- `http2` enables HTTP/2. Install `solathon[http2]` for it.
+- `max_retries` retries requests on HTTP 429, 5xx gateway errors and transport
+  errors, with exponential backoff starting at `retry_backoff` seconds. Airdrop
+  requests are not retried, because a replay can pay out twice.
 
 Use the context manager whenever Solathon creates the HTTP transport:
 
@@ -45,6 +55,25 @@ with Client("https://api.mainnet-beta.solana.com") as client:
     balance = client.get_balance(address, commitment="confirmed")
 ```
 </Code>
+
+## One-call helpers
+
+For common tasks, use the high-level methods. They cover blockhash, fees,
+simulation, signing and confirmation:
+
+<Code>
+```python
+with Client("https://api.devnet.solana.com") as client:
+    print(client.get_sol_balance(wallet.public_key))
+    signature = client.transfer_sol(wallet, address, sol="0.01")
+```
+</Code>
+
+The full list is `transfer_sol`, `transfer_token`, `send_instructions`,
+`create_token`, `mint_tokens`, `airdrop`, `get_sol_balance`, `get_token_balance`
+and `get_token_balances`. See [Transfers and balances](/helpers). These read at
+`confirmed` by default. The RPC methods below use the node's default,
+`finalized`, unless you pass `commitment`.
 
 ## Response modes
 
@@ -61,7 +90,8 @@ with Client(endpoint, clean_response=False) as client:
 </Code>
 
 The cleaned client raises `RPCRequestError` for JSON-RPC failures rather than
-returning an error dictionary.
+returning an error dictionary. HTTP and network failures raise the `httpx`
+error, such as `httpx.HTTPStatusError` for a 429 response.
 
 ## RPC methods
 
@@ -78,7 +108,9 @@ The client covers the current Solana HTTP RPC surface in these groups:
   `get_health`, `get_identity`, `get_version`, `get_highest_snapshot_slot`,
   `get_leader_schedule`, `get_max_retransmit_slot`,
   `get_max_shred_insert_slot`, `get_slot`, `get_slot_leader`,
-  `get_slot_leaders`, `minimum_ledger_slot`, and `get_vote_accounts`.
+  `get_slot_leaders`, `minimum_ledger_slot`, `get_vote_accounts`,
+  `get_ag_genesis_cert` (Agave 4.2 or newer), and
+  `get_vat_active_set_rank_map` (Agave 4.5 or newer).
 - **Fees, inflation, and supply:** `get_fee_for_message`,
   `get_recent_prioritization_fees`, `get_inflation_governor`,
   `get_inflation_rate`, `get_inflation_reward`, `get_supply`, and
@@ -87,6 +119,13 @@ The client covers the current Solana HTTP RPC surface in these groups:
   `get_token_accounts_by_delegate`, `get_all_token_accounts_by_owner`,
   `get_token_account_balance`, `get_token_supply`, and
   `get_token_largest_accounts`.
+- **Digital assets (DAS):** `get_asset`, `get_assets_by_owner`,
+  `search_assets`, and `get_asset_proof`. See
+  [below](#nfts-and-digital-assets-das).
+- **Decoded accounts:** `get_token_mint`, `get_token_account`,
+  `get_nonce_account`, `get_address_lookup_table`, and
+  `get_multiple_accounts_batched`.
+- **Estimates:** `estimate_compute_units` and `estimate_priority_fee`.
 - **Transactions:** `get_transaction`, `get_transaction_count`,
   `get_signatures_for_address`, `get_signature_statuses`,
   `get_recent_performance_samples`, `simulate_transaction`,
@@ -95,6 +134,22 @@ The client covers the current Solana HTTP RPC surface in these groups:
 
 For the exact RPC meaning and accepted configuration values, use the
 [canonical Solana HTTP RPC reference](https://solana.com/docs/rpc/http).
+
+<Callout type="info">
+  Validators running Agave 5.0 or newer no longer serve `getProgramAccounts`,
+  `getLargestAccounts`, `getSupply`, `getTokenAccountsByOwner`,
+  `getTokenAccountsByDelegate` and `getTokenLargestAccounts`. The matching
+  methods need an RPC provider or indexer endpoint that does.
+</Callout>
+
+### New parameters in 3.1
+
+| Method | Parameter |
+| --- | --- |
+| `get_transaction` | `min_context_slot` |
+| `get_signature_statuses` | `commitment`, `min_context_slot` |
+| `get_leader_schedule` | `key_by_vote_account` |
+| `simulate_transaction` | `inner_instructions_encoding` (`"json"` or `"jsonParsed"`, Agave 4.5 or newer) |
 
 ### `get_block` result shapes
 
@@ -146,9 +201,38 @@ with Client(endpoint) as client:
 ```
 </Code>
 
+## NFTs and digital assets (DAS)
+
+These methods call the Digital Asset Standard API. RPC providers such as Helius,
+Triton and QuickNode serve it. A plain validator and the public endpoints do
+not, so use your provider's URL:
+
+<Code>
+```python
+with Client(provider_url) as client:
+    asset = client.get_asset("F9Lw3ki3hJ7PF9HQXsBzoY8GyE6sPoEZZdXJBsTTD2rk")
+    print(asset["ownership"]["owner"])
+
+    page = client.get_assets_by_owner(owner, page=1, limit=100)
+    for item in page["items"]:
+        print(item["id"])
+
+    found = client.search_assets(ownerAddress=str(owner), tokenType="all", limit=50)
+```
+</Code>
+
+- `get_assets_by_owner` returns one page of at most 1000 assets. Page with
+  `page`, or with the `before` and `after` cursors.
+- `search_assets` takes the filters under their DAS (camelCase) names.
+- `get_asset_proof(asset_id)` returns the Merkle proof needed to transfer or
+  burn a compressed NFT.
+
+Results are plain dictionaries, as the provider sends them.
+
 ## Sending and confirming safely
 
-Prefer `send_and_confirm_transaction`. When Solathon fetches the blockhash, it
+To send instructions, prefer [`send_instructions`](/helpers#send_instructions).
+To send a transaction you built yourself, use `send_and_confirm_transaction`. When Solathon fetches the blockhash, it
 also tracks `lastValidBlockHeight` and stops polling when the transaction can no
 longer land.
 
@@ -168,6 +252,12 @@ with Client(endpoint) as client:
   `last_valid_block_height`. Durable-nonce transactions use a finite `timeout`
   instead because they do not expire at a last-valid block height.
 </Callout>
+
+`send_and_confirm_transaction` waits for `finalized` unless you pass a
+`commitment`. If the reply to the send is lost, it keeps tracking the signature
+it computed itself. A transaction that fails, expires or cannot be confirmed
+raises `TransactionStatusError`, a subclass of `RPCRequestError` with a
+`signature`. Check that signature before you send again.
 
 ## Simulating unsigned transactions
 
@@ -194,7 +284,10 @@ sending the request.
 
 ## Versioned responses
 
-Block and transaction RPC requests use `max_supported_transaction_version`.
-Keep this value aligned with the message versions your application can decode.
-Do not request v1 responses from a cluster until that cluster advertises v1
-support.
+Version 1 transactions are live on mainnet. `get_block` and `get_transaction`
+therefore send `max_supported_transaction_version=1` by default, which covers
+legacy, v0 and v1 transactions. With a lower value, the node returns an error for
+a block or transaction that uses a newer version.
+
+If your own code cannot handle v1, pass `max_supported_transaction_version=0` and
+handle that error.

@@ -1,13 +1,13 @@
 ---
 title: Borsh & Anchor Helpers
-description: Zero-dependency pure-Python Borsh binary serialization/deserialization and Anchor 8-byte instruction, account, and event discriminators.
+description: Borsh serialization and deserialization, including enums, arrays, maps, sets and 256-bit integers, and Anchor 8-byte instruction, account, and event discriminators.
 ---
 
 import { Code } from '../../components/Code'
 
 # Borsh & Anchor Helpers
 
-Solathon 3 ships a fast, zero-dependency pure-Python **Borsh** codec (`BorshWriter` / `BorshReader`) alongside standard **Anchor** 8-byte SHA-256 discriminator helpers, ideal for calling Anchor or custom Solana programs without bulky third-party schema dependencies.
+Solathon has a **Borsh** codec (`BorshWriter` / `BorshReader`) and the standard **Anchor** 8-byte SHA-256 discriminator helpers. Use them to call custom Solana programs. If an Anchor program has an IDL, [`Program`](/anchor) does this work for you.
 
 ## Encode an Anchor Instruction
 
@@ -56,6 +56,42 @@ with Client("https://api.devnet.solana.com") as client:
 ```
 </Code>
 
+## Enums, Arrays, Maps and Sets
+
+An enum is a one-byte variant index followed by the variant's payload. To read one, list a reader per variant in Rust declaration order, with `None` for variants without fields:
+
+<Code>
+```python
+from solathon import BorshReader, BorshWriter
+
+# enum Order { Cancel, Buy(u64) }
+data = BorshWriter().write_enum(1, 500, BorshWriter.write_u64).to_bytes()
+
+variant, value = BorshReader(data).read_enum([None, BorshReader.read_u64])
+print(variant, value)   # 1 500
+```
+</Code>
+
+<Code>
+```python
+data = (
+    BorshWriter()
+    .write_array([1, 2, 3], BorshWriter.write_u16)                  # [u16; 3]
+    .write_map({"a": 1, "b": 2}, BorshWriter.write_string, BorshWriter.write_u64)
+    .write_set({3, 1}, BorshWriter.write_u8)
+    .write_u256(10**30)
+    .to_bytes()
+)
+
+reader = BorshReader(data)
+print(reader.read_array(3, BorshReader.read_u16))                   # [1, 2, 3]
+print(reader.read_map(BorshReader.read_string, BorshReader.read_u64))
+print(reader.read_set(BorshReader.read_u8), reader.read_u256())
+```
+</Code>
+
+Maps and sets are written in sorted order, as Borsh requires. Reading rejects unsorted or repeated entries. A fixed-length array has no length prefix, so the reader needs the length.
+
 ## Supported Types
 
 | Type | Writer Method | Reader Method |
@@ -66,8 +102,14 @@ with Client("https://api.devnet.solana.com") as client:
 | `u32` / `i32` | `write_u32(v)` / `write_i32(v)` | `read_u32()` / `read_i32()` |
 | `u64` / `i64` | `write_u64(v)` / `write_i64(v)` | `read_u64()` / `read_i64()` |
 | `u128` / `i128` | `write_u128(v)` / `write_i128(v)` | `read_u128()` / `read_i128()` |
+| `u256` / `i256` | `write_u256(v)` / `write_i256(v)` | `read_u256()` / `read_i256()` |
 | `f32` / `f64` | `write_f32(v)` / `write_f64(v)` | `read_f32()` / `read_f64()` |
 | `String` / `Vec<u8>` | `write_string(s)` / `write_bytes(b)` | `read_string()` / `read_bytes()` |
 | `Pubkey` | `write_pubkey(pk)` | `read_pubkey()` |
 | `Option<T>` | `write_option(val, fn)` | `read_option(fn)` |
 | `Vec<T>` | `write_vec(items, fn)` | `read_vec(fn)` |
+| `[T; N]` | `write_array(items, fn)` | `read_array(n, fn)` |
+| `[u8; N]` | `write_fixed_bytes(b)` | `read_fixed_bytes(n)` |
+| enum | `write_enum(variant, value, fn)` | `read_enum([fn_or_None, ...])` |
+| `HashMap` / `BTreeMap` | `write_map(items, key_fn, value_fn)` | `read_map(key_fn, value_fn)` |
+| `HashSet` / `BTreeSet` | `write_set(items, fn)` | `read_set(fn)` |

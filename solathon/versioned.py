@@ -1,8 +1,8 @@
 """Pure-Python high-performance Solana versioned messages and transactions.
 
-Implements v0 (Address Lookup Tables) and experimental SIMD-0385 v1 (inline
+Implements v0 (Address Lookup Tables) and SIMD-0385 v1 (inline
 TransactionConfig, 4096-byte limit) compilation, sanitization, signing,
-verification, and binary wire serialization/deserialization in 100% pure Python
+verification, and binary wire serialization/deserialization in pure Python
 with zero ``solders`` or Rust bindings.
 """
 
@@ -28,7 +28,7 @@ from .core.message import (
 )
 from .keypair import Keypair
 from .publickey import PublicKey, PublicKeyLike
-from .signature import Signature
+from .signature import Signature, _signature_bytes
 from .transaction import DEFAULT_SIGNATURE, PACKET_DATA_SIZE, SIGNATURE_LENGTH
 
 LOOKUP_TABLE_META_SIZE = 56
@@ -61,6 +61,16 @@ _UNPACK_U64 = struct.Struct("<Q").unpack_from
 _PACK_V1_IX_HEADER = struct.Struct("<BBH").pack
 _UNPACK_V1_IX_HEADER = struct.Struct("<BBH").unpack_from
 _UNPACK_ALT_META = struct.Struct("<IQQBB").unpack_from
+
+
+def _bounded_bytes(
+    buffer: bytes | bytearray | memoryview, limit: int, name: str
+) -> bytes:
+    """Check the size of untrusted input before copying it."""
+    size = buffer.nbytes if isinstance(buffer, memoryview) else len(buffer)
+    if size > limit:
+        raise ValueError(f"{name} exceeds the {limit}-byte limit")
+    return buffer if type(buffer) is bytes else bytes(buffer)
 
 
 def _public_key(value: PublicKeyLike) -> PublicKey:
@@ -225,12 +235,12 @@ class MessageAddressTableLookup:
 
 @dataclass(frozen=True, slots=True)
 class TransactionConfig:
-    """Inline execution configuration for an experimental SIMD-0385 v1 message.
+    """Inline execution configuration for a SIMD-0385 v1 message.
 
     ``priority_fee`` is the transaction's total priority fee in lamports (not
-    micro-lamports per compute unit). Solathon requires positive
-    ``compute_unit_limit`` and ``loaded_accounts_data_size_limit`` when a v1
-    message is compiled or signed.
+    micro-lamports per compute unit). An unset limit means zero on chain, so
+    :meth:`MessageV1.compile` requires a positive ``compute_unit_limit`` and
+    ``loaded_accounts_data_size_limit``.
     """
 
     priority_fee: int | None = None
@@ -455,12 +465,11 @@ class MessageV0(Message):
             raise ValueError(
                 "Invalid MessageV0: header counts exceed static account keys"
             )
-        if h.num_required_signatures > 0 and (
-            h.num_readonly_signed_accounts >= h.num_required_signatures
-        ):
+        if h.num_readonly_signed_accounts >= h.num_required_signatures:
             raise ValueError("Invalid MessageV0: fee payer must be a writable signer")
-        if h.num_required_signatures == 0 and h.num_readonly_signed_accounts > 0:
-            raise ValueError("Invalid MessageV0: readonly signed exceeds signers")
+        signer_keys = self.account_keys[: h.num_required_signatures]
+        if len(set(signer_keys)) != len(signer_keys):
+            raise ValueError("Invalid MessageV0: duplicate required signers")
 
         for lookup in self.address_table_lookups:
             if not lookup.writable_indexes and not lookup.readonly_indexes:
@@ -473,7 +482,7 @@ class MessageV0(Message):
                 raise ValueError(
                     "Invalid MessageV0: instruction program_id_index is out of bounds"
                 )
-            if ix.program_id_index == 0 and h.num_required_signatures > 0:
+            if ix.program_id_index == 0:
                 raise ValueError(
                     "Invalid MessageV0: fee payer cannot be invoked as a program"
                 )
@@ -504,6 +513,14 @@ class MessageV0(Message):
             raise TypeError(
                 "lookup_tables must contain AddressLookupTableAccount objects"
             )
+        # Indexes resolve against one on-chain account, so snapshots must agree.
+        unique_tables: dict[PublicKey, AddressLookupTableAccount] = {}
+        for table in table_list:
+            if unique_tables.setdefault(table.key, table).addresses != table.addresses:
+                raise ValueError(
+                    f"Lookup table {table.key} was supplied more than once with "
+                    "different addresses; pass only its latest state"
+                )
 
         # Validate blockhash early
         bh_str = str(recent_blockhash)
@@ -568,7 +585,7 @@ class MessageV0(Message):
         loaded_writable: list[PublicKey] = []
         loaded_readonly: list[PublicKey] = []
 
-        for table in table_list:
+        for table in unique_tables.values():
             if not remaining_writable and not remaining_readonly:
                 break
             w_idx = bytearray()
@@ -783,7 +800,7 @@ class MessageV0(Message):
     def from_buffer(cls, buffer: bytes | bytearray | memoryview) -> MessageV0:
         if not isinstance(buffer, (bytes, bytearray, memoryview)):
             raise TypeError("Versioned message buffer must be bytes-like")
-        raw = bytes(buffer) if type(buffer) is not bytes else buffer
+        raw = _bounded_bytes(buffer, PACKET_DATA_SIZE, "MessageV0 buffer")
         message, end_offset = cls._from_buffer_at(raw, 0, sanitize=True)
         if end_offset != len(raw):
             raise ValueError("Invalid MessageV0: trailing bytes after message")
@@ -791,11 +808,12 @@ class MessageV0(Message):
 
 
 class MessageV1(Message):
-    """Experimental SIMD-0385 v1 message with inline execution limits.
+    """A SIMD-0385 v1 message with inline execution limits.
 
-    V1 messages do not support address lookup tables. Compute Budget program
-    instructions are rejected because v1 carries those settings inline via
-    :class:`TransactionConfig`.
+    V1 messages do not support address lookup tables. :meth:`compile` rejects
+    Compute Budget program instructions because v1 carries those settings inline
+    via :class:`TransactionConfig`. The cluster accepts them as no-ops, so
+    messages parsed from the wire may still contain them.
     """
 
     VERSION = 1
@@ -869,6 +887,8 @@ class MessageV1(Message):
             raise ValueError(
                 "Invalid MessageV1: header counts exceed account_keys length"
             )
+        if len(set(self.account_keys)) != num_keys:
+            raise ValueError("Invalid MessageV1: account_keys contains duplicates")
 
         for ix in self.instructions:
             if not (0 <= ix.program_id_index < num_keys):
@@ -890,16 +910,6 @@ class MessageV1(Message):
                     raise ValueError(
                         "Invalid MessageV1: instruction account index is out of bounds"
                     )
-
-    def _validate_execution_invariants(self) -> None:
-        self.config.validate_for_execution()
-        self.sanitize()
-        for ix in self.instructions:
-            if self.account_keys[ix.program_id_index] == _COMPUTE_BUDGET_PROGRAM_ID:
-                raise ValueError(
-                    "Compute Budget program instructions are no-ops in MessageV1; "
-                    "set their values on TransactionConfig instead"
-                )
 
     @classmethod
     def compile(
@@ -1123,7 +1133,7 @@ class MessageV1(Message):
     def from_buffer(cls, buffer: bytes | bytearray | memoryview) -> MessageV1:
         if not isinstance(buffer, (bytes, bytearray, memoryview)):
             raise TypeError("Versioned message buffer must be bytes-like")
-        raw = bytes(buffer) if type(buffer) is not bytes else buffer
+        raw = _bounded_bytes(buffer, cls.MAX_TRANSACTION_SIZE, "MessageV1 buffer")
         message, end_offset = cls._from_buffer_at(raw, 0, sanitize=True)
         if end_offset != len(raw):
             raise ValueError("Invalid MessageV1: trailing bytes after message")
@@ -1134,7 +1144,7 @@ VersionedMessage = MessageV0 | MessageV1
 
 
 class VersionedTransaction:
-    """A pure-Python signed v0 or experimental v1 transaction."""
+    """A pure-Python signed v0 or v1 transaction."""
 
     __slots__ = ("message", "signers", "signatures", "_trusted_sigs")
 
@@ -1163,26 +1173,38 @@ class VersionedTransaction:
         return self.message.VERSION
 
     def _message_data(self) -> bytes:
-        if isinstance(self.message, MessageV1):
-            self.message._validate_execution_invariants()
         return self.message.serialize()
 
     def _required_signer_keys(self) -> list[PublicKey]:
         count = self.message.header.num_required_signatures
         return self.message.static_account_keys[:count]
 
+    def _freeze_signatures(self) -> None:
+        """Replace mutable buffers so the trust cache compares real snapshots."""
+        if any(type(signature) is not bytes for signature in self.signatures):
+            self.signatures = [_signature_bytes(value) for value in self.signatures]
+
+    def _check_signature_count(self) -> None:
+        if len(self.signatures) != self.message.header.num_required_signatures:
+            raise ValueError("Signature count does not match the versioned message")
+
     def sign(self) -> None:
+        self._freeze_signatures()
+        self._check_signature_count()
         message_data = self._message_data()
         signer_indices = {
             public_key: index
             for index, public_key in enumerate(self._required_signer_keys())
         }
+        fresh: set[int] = set()
         for signer in self.signers:
             index = signer_indices.get(signer.public_key)
             if index is None:
                 raise ValueError("Signer is not required by the versioned message")
             self.signatures[index] = signer.sign(message_data).signature
-        if len(self.signers) == len(self.signatures):
+            if type(signer) is Keypair:  # a subclass may sign differently
+                fresh.add(index)
+        if len(fresh) == len(self.signatures):
             self._trusted_sigs = (message_data, tuple(self.signatures))
         else:
             self._trusted_sigs = None
@@ -1193,9 +1215,8 @@ class VersionedTransaction:
         signature: bytes | bytearray | memoryview | Signature,
     ) -> None:
         normalized_key = _public_key(public_key)
-        raw_signature = (
-            signature._bytes if isinstance(signature, Signature) else bytes(signature)
-        )
+        raw_signature = _signature_bytes(signature)
+        self._check_signature_count()
         if len(raw_signature) != SIGNATURE_LENGTH:
             raise ValueError(f"Signature must contain {SIGNATURE_LENGTH} bytes")
         try:
@@ -1217,8 +1238,9 @@ class VersionedTransaction:
         if len(self.signatures) != len(required_keys):
             return False
         try:
+            self._freeze_signatures()
             message_data = self._message_data()
-        except ValueError:
+        except (TypeError, ValueError):
             return False
         for public_key, signature in zip(required_keys, self.signatures, strict=True):
             if signature == DEFAULT_SIGNATURE or len(signature) != SIGNATURE_LENGTH:
@@ -1234,8 +1256,9 @@ class VersionedTransaction:
         if len(self.signatures) != len(required_keys):
             return False
         try:
+            self._freeze_signatures()
             message_data = self._message_data()
-        except ValueError:
+        except (TypeError, ValueError):
             return False
         for public_key, signature in zip(required_keys, self.signatures, strict=True):
             if signature == DEFAULT_SIGNATURE:
@@ -1249,11 +1272,16 @@ class VersionedTransaction:
         return True
 
     def serialize(self, require_all_signatures: bool = True) -> bytes:
+        self._freeze_signatures()
+        self._check_signature_count()
         message_data = self._message_data()
-        if len(self.signatures) != self.message.header.num_required_signatures:
-            raise ValueError("Signature count does not match the versioned message")
 
         current_tuple = tuple(self.signatures)
+        # The trust cache may hold a partially signed state, so check separately.
+        if require_all_signatures and DEFAULT_SIGNATURE in current_tuple:
+            raise ValueError(
+                "Versioned transaction signatures are invalid or incomplete"
+            )
         trusted = self._trusted_sigs
         if trusted is None or trusted != (message_data, current_tuple):
             if require_all_signatures:
@@ -1293,10 +1321,7 @@ class VersionedTransaction:
         signatures: Sequence[bytes | bytearray | memoryview | Signature],
     ) -> VersionedTransaction:
         transaction = cls(message)
-        transaction.signatures = [
-            sig._bytes if isinstance(sig, Signature) else bytes(sig)
-            for sig in signatures
-        ]
+        transaction.signatures = [_signature_bytes(sig) for sig in signatures]
         if len(transaction.signatures) != message.header.num_required_signatures:
             raise ValueError("Signature count does not match the versioned message")
         if any(len(sig) != SIGNATURE_LENGTH for sig in transaction.signatures):
@@ -1318,7 +1343,7 @@ class VersionedTransaction:
     ) -> VersionedTransaction:
         if not isinstance(buffer, (bytes, bytearray, memoryview)):
             raise TypeError("Versioned transaction buffer must be bytes-like")
-        raw = bytes(buffer) if type(buffer) is not bytes else buffer
+        raw = _bounded_bytes(buffer, V1_MAX_TRANSACTION_SIZE, "Versioned transaction")
         if not raw:
             raise ValueError("Versioned transaction buffer is empty")
 
